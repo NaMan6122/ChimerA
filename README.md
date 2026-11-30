@@ -11,7 +11,7 @@ machine it runs on.
 Go 1.25  ·  ~21 MB static binary  ·  MIT  ·  self-host free, managed single-tenant
 ```
 
-> **Users** — [Install](#install) · [The native harness](#the-native-harness-context-lives-at-the-provider) · [API](docs/API.md) · [Chat UIs](docs/CHAT-UI.md) · [Harness internals](docs/SPIN.md) · [Changelog](CHANGELOG.md)
+> **Users** — [Install](#install) · [The native harness](#the-native-harness-context-lives-at-the-provider) · [API](docs/API.md) · [Chat UIs](docs/CHAT-UI.md) · [CI & automations](docs/CI.md) · [Harness internals](docs/SPIN.md) · [Changelog](CHANGELOG.md)
 >
 > **Operators** — [Architecture](docs/ARCHITECTURE.md) · [Providers](docs/PROVIDERS.md) · [Observability](docs/OBSERVABILITY.md) · [Metering](docs/METERING.md) · [Distribution](docs/DISTRIBUTION.md)
 >
@@ -253,6 +253,12 @@ opencode, your own agent loop — keeps working.
 - **Agent-native.** As the model: swap the base URL. As a tool: escalate hard
   reasoning steps through MCP `chat`,
   or let several subscriptions vote behind one call.
+- **Usable from CI without putting cookies in CI.** The gateway on your
+  always-on machine is the relay; runners reach it over Tailscale or a
+  Cloudflare Tunnel holding only a revocable per-repo token. A composite
+  action (`uses: NaMan6122/ChimerA@<ref>`) continues one upstream
+  conversation per job, so step 2 sends a sentence, not the diff again.
+  Sessions are isolated per tenant. [`docs/CI.md`](docs/CI.md).
 
 ---
 

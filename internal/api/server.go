@@ -61,6 +61,10 @@ type Server struct {
 	// repeat it into a conversation that already holds it.
 	convMu   sync.Mutex
 	convSeen map[string]*convTracker
+	// tenantGen counts tenant-scoped refreshes per (tenant, provider); it is
+	// part of every thread key those turns produce (see tenantScope). Guarded
+	// by convMu.
+	tenantGen map[string]uint64
 }
 
 // convTracker is the high-water mark for one upstream conversation.
@@ -705,7 +709,9 @@ func (s *Server) doProviderTurn(r *http.Request, alog *logging.Logger, provider 
 	telemetry.RecordSuccess(providerName)
 	telemetry.ObserveChatRequest(providerName, model, "200")
 	s.recordUsage(tenant, providerName, model, false, len(prompt), len(resp.Message), time.Since(sendStart), 200)
-	s.saveSessionURL(sessionID, provider)
+	if sessionID != "" {
+		s.saveSessionURL(threadID, provider) // threadID is the tenant-scoped key
+	}
 	return resp.Message, http.StatusOK, "", "", ""
 }
 
@@ -762,6 +768,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		promptProvider = s.cfg.Provider
 	}
 	prompt := buildPrompt(req.Messages, req.Tools, promptProvider)
+	tenant := s.tenantOf(r)
 
 	// Session continuity: X-Session-Id / X-Thread-Id header or req.User
 	if sessionID != "" {
@@ -774,7 +781,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		// Save session URL after successful response (handled below)
-		threadID = sessionID // use sessionID as threadID for provider
+		// The provider keys the upstream conversation on a tenant-scoped id, so
+		// one tenant can never continue another's conversation by its name.
+		threadID = s.sessionThread(tenant, providerName, sessionID)
 	}
 
 	// A stateless client re-sends the whole history every turn. When the upstream
@@ -782,7 +791,6 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// the reason a 48k tool prompt grew by ~4k per turn. Only browserless
 	// transports keep server-side history, and a webapi->dom fallback must still
 	// receive the full prompt, so both are required.
-	tenant := s.tenantOf(r)
 	if sessionID == "" && !promptLimitApplies(provider) {
 		if _, isFallback := provider.(*providers.Fallback); !isFallback {
 			key, cont := s.isContinuation(tenant, providerName, req.Messages)
@@ -918,6 +926,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 	prompt := buildPrompt(msgs, chatTools, promptProvider)
 
+	tenant := s.tenantOf(r)
 	sessionID := extractSessionID(r, req.User)
 	if sessionID != "" {
 		if len(msgs) > 2 {
@@ -925,7 +934,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 				prompt = pruned
 			}
 		}
-		threadID = sessionID
+		threadID = s.sessionThread(tenant, providerName, sessionID)
 	}
 
 	maxChars := s.cfg.MaxPromptChars
@@ -939,7 +948,6 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tenant := s.tenantOf(r)
 	if s.quotaExceeded(tenant) {
 		alog.Warnf("Quota exceeded for tenant %q", tenant)
 		telemetry.ObserveChatRequest(providerName, req.Model, "429")
@@ -1013,9 +1021,14 @@ func turnFailure(code int, errMsg string) string {
 // instead of producing one file per turn, and the digest is deterministic,
 // so a conversation continued after a gateway restart lands in the same file.
 // UI side-requests (title/tag generation) have a different opening and so get
-// their own small, deletable transcripts.
+// their own small, deletable transcripts. Other tenants' session ids are
+// prefixed with the tenant, so two tenants reusing one id never interleave
+// their turns in one local transcript; the operator's own ids stay as sent.
 func transcriptID(sessionID, tenant string, msgs []models.ChatMessage) string {
 	if sessionID != "" {
+		if tenant != "" && tenant != auth.DefaultTenant {
+			return tenant + "--" + sessionID
+		}
 		return sessionID
 	}
 	h := sha256.New()
@@ -1051,8 +1064,9 @@ func (s *Server) recordTurn(sessionID, providerName, model, userMsg, prompt, ans
 	})
 }
 
-// saveSessionURL persists the conversation URL for X-Session-Id continuity.
-// No-op when sessionID empty or sessionMgr nil (single mode).
+// saveSessionURL persists the conversation URL for X-Session-Id continuity,
+// keyed by the tenant-scoped thread key (sessionThread), never the raw id.
+// No-op when the key is empty or sessionMgr nil (single mode).
 func (s *Server) saveSessionURL(sessionID string, provider providers.Provider) {
 	if sessionID == "" || s.sessionMgr == nil || provider == nil {
 		return
@@ -1074,7 +1088,11 @@ func (s *Server) handleStreamingCompletion(w http.ResponseWriter, r *http.Reques
 		provider = s.provider
 		mu = &s.mu
 	}
-	s.handleStreamingCompletionWithProvider(w, r, prompt, threadID, req, provider, mu, extractSessionID(r, req.User))
+	sessionID := extractSessionID(r, req.User)
+	if sessionID != "" {
+		threadID = s.sessionThread(s.tenantOf(r), provider.Name(), sessionID)
+	}
+	s.handleStreamingCompletionWithProvider(w, r, prompt, threadID, req, provider, mu, sessionID)
 }
 
 // handleStreamingCompletionWithProvider is the pooled-aware streaming path (per-provider mutex and model).
@@ -1155,7 +1173,9 @@ func (s *Server) handleStreamingCompletionWithProvider(w http.ResponseWriter, r 
 	telemetry.RecordSuccess(providerName)
 	telemetry.ObserveChatRequest(providerName, req.Model, "200")
 	s.recordUsage(tenant, providerName, req.Model, true, len(prompt), len(providerResp.Message), time.Since(sendStart), 200)
-	s.saveSessionURL(sessionID, provider)
+	if sessionID != "" {
+		s.saveSessionURL(threadID, provider) // threadID is the tenant-scoped key
+	}
 	text := providerResp.Message
 	// Preserve the turn locally, mirroring the non-streaming path.
 	s.recordTurn(transcriptID(sessionID, tenant, req.Messages), providerName, provider.ModelID(),
@@ -1379,7 +1399,7 @@ func hasFingerprintPrefix(fps, prefix []string) bool {
 // treated as a new conversation, never as a delta.
 func (s *Server) isContinuation(tenant, providerName string, msgs []models.ChatMessage) (string, bool) {
 	fps := messageFingerprints(msgs)
-	key := conversationKey(tenant, providerName, msgs)
+	key := conversationKey(s.tenantScope(tenant, providerName), providerName, msgs)
 
 	s.convMu.Lock()
 	defer s.convMu.Unlock()
@@ -1555,6 +1575,24 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	if mu == nil {
 		mu = &s.mu
 	}
+	tenant := s.tenantOf(r)
+	if s.tenantScopedRefresh(tenant, provider) {
+		// A browserless NewChat would clear every tenant's conversations; give
+		// this tenant a fresh generation of its own instead. Its old upstream
+		// threads are simply never addressed again and age out of the
+		// provider's bounded table.
+		gen := s.bumpTenantGen(tenant, providerName)
+		log_.Infof("Tenant-scoped refresh for %q on provider %s (generation %d)", tenant, providerName, gen)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":     "ok",
+			"provider":   providerName,
+			"model":      provider.ModelID(),
+			"scope":      "tenant",
+			"elapsed_ms": 0,
+		})
+		return
+	}
 	log_.Infof("Refresh requested for provider %s (model hint=%q) from %s", providerName, targetModel, r.RemoteAddr)
 	if !acquireProviderLock(r.Context(), mu, 30*time.Second) {
 		writeJSONError(w, http.StatusGatewayTimeout, "provider_busy", "provider busy, try again later")
@@ -1569,12 +1607,16 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "provider_error", fmt.Sprintf("refresh failed for %s: %v", providerName, err))
 		return
 	}
+	// The provider's conversation state is gone; continuation tracking must
+	// not keep sending deltas into conversations that no longer hold the rest.
+	s.forgetConversations(providerName)
 	log_.Infof("Refresh succeeded for %s in %v", providerName, elapsed)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"status":     "ok",
 		"provider":   providerName,
 		"model":      provider.ModelID(),
+		"scope":      "provider",
 		"elapsed_ms": elapsed.Milliseconds(),
 	})
 }

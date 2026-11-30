@@ -194,6 +194,9 @@ func main() {
 		log.Fatalf("cannot listen on %s: %v\n  Another Chimera is probably running: pgrep -fl 'chimera$'", addr, err)
 	}
 	defer ln.Close()
+	if warn := api.ExposureWarning(cfg.APIHost, cfg.APIKeys); warn != "" {
+		log_.Warnf("%s", warn)
+	}
 
 	// ── Browser launch: single vs pooled (single Chromium with page-per-provider) ──
 	var (

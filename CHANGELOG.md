@@ -7,6 +7,63 @@ see [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md).
 
 ## [Unreleased]
 
+### Added — CI and automations
+
+- **The relay pattern ([docs/CI.md](docs/CI.md))**: the gateway on your
+  always-on machine holds the vendor sessions. CI reaches it over Tailscale,
+  a Cloudflare Tunnel (with an Access service token) or any reverse proxy,
+  and holds only a revocable per-repo `API_TOKENS` bearer token. Vendor
+  cookies never go into CI. The doc covers token issue, overlap rotation and
+  revocation, quotas, what a CI token can and cannot reach, and
+  prompt-injection hygiene.
+- **GitHub composite action** (`uses: NaMan6122/ChimerA@<ref>`, root
+  `action.yml`). It sends one new message per step on
+  `X-Session-Id: gha-<run_id>-<attempt>-<job>`, so every step of a job
+  continues one upstream conversation and turn 2 never re-sends the diff.
+  Inputs: `prompt`/`prompt-file`, `system` (sent on the first turn only),
+  `files`/`context` with a `max-chars` cap, `output-file`, `headers`.
+  Outputs: `response`, `response-file`, `session-id`, `turn`, `error`. The
+  engine, `scripts/ci/chimera-ask.sh`, is bash + curl + jq only.
+  - Always uses `stream:false`, so a provider failure cannot hide inside an
+    HTTP 200 stream.
+  - Retries only requests that never reached a vendor (connect failures,
+    502/503, `rate_limit_exceeded`, `provider_busy`). A delivered turn is
+    never sent twice.
+  - The token stays in a 0600 header file, never on the command line, and is
+    masked.
+  - Refuses plain `http://` outside loopback or Tailscale.
+  - Defangs workflow commands in server-supplied text.
+  - Never logs model output.
+- **Example workflows** in `examples/ci/`: two-turn PR review posted with
+  `gh`, release-notes drafting from `git log`, and failing-test triage
+  (advisory, `fail-on-error: false`).
+
+### Security
+
+- **`X-Session-Id` is scoped to the authenticated tenant.** Previously the raw
+  id was the provider's conversation key. On a gateway with several
+  `API_TOKENS` tenants, a tenant that sent another tenant's session id
+  continued that conversation and could read it back. This affected
+  `/v1/chat/completions` (streaming and not) and `/v1/responses`, through
+  the header or the `user` field. Keys are now derived from the tenant with a
+  self-delimiting encoding, so no session string can forge another tenant's
+  key. Gateway transcripts of non-operator tenants are stored as
+  `<tenant>--<id>`.
+- **`POST /v1/refresh` from an `API_TOKENS` tenant no longer wipes every
+  tenant's conversations** on a multi-tenant browserless gateway. It starts a
+  new conversation generation for that tenant on that provider only
+  (`"scope":"tenant"`). The
+  operator key, single-tenant gateways and DOM transports keep the
+  provider-wide reset (`"scope":"provider"`).
+- **Startup warning** when `API_HOST` is reachable beyond loopback and either
+  no token is set or the docs' example token `chimera` is accepted.
+
+### Fixed
+
+- After a provider-wide `/v1/refresh`, a stateless client that re-sends its
+  history now gets the full history upstream again. Before, it was still
+  recognised as a continuation, and only the delta reached the fresh, empty
+  conversation.
 Health checks that cannot lie. A live test after two weeks unattended found 1
 of 7 browserless providers working while `chimera doctor` reported OK and the
 `PROVIDER=all` pool logged every provider "ready".

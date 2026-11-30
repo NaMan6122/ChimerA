@@ -70,3 +70,43 @@ func TestOpen(t *testing.T) {
 		t.Fatal("open registry should allow all")
 	}
 }
+
+func TestTenantCount(t *testing.T) {
+	cases := []struct {
+		primary, extra string
+		want           int
+	}{
+		{"", "", 0},
+		{"sek", "", 1},
+		{"", "ci=c1", 1},
+		// Two tokens for one tenant is a rotation overlap, not a second tenant.
+		{"", "ci=old, ci=new", 1},
+		{"sek", "acme=a1, basic=b2", 3},
+	}
+	for _, c := range cases {
+		k, err := New(c.primary, c.extra)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := k.TenantCount(); got != c.want {
+			t.Errorf("New(%q,%q).TenantCount() = %d, want %d", c.primary, c.extra, got, c.want)
+		}
+	}
+	var nilKeys *Keys
+	if nilKeys.TenantCount() != 0 {
+		t.Error("nil registry should count zero tenants")
+	}
+}
+
+func TestAccepts(t *testing.T) {
+	k, err := New("sek", "acme=a1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !k.Accepts("sek") || !k.Accepts("a1") || k.Accepts("nope") || k.Accepts("") {
+		t.Fatal("Accepts must match exactly the configured tokens")
+	}
+	if Open().Accepts("") || Open().Accepts("anything") {
+		t.Fatal("an open registry has no credentials to accept")
+	}
+}
