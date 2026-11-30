@@ -22,6 +22,11 @@ see [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md).
   `SNlM0e` nonce, so every turn then failed with an opaque
   `400 [["e",4,…]]`. The redirect now maps to `ErrSessionExpired` with the
   re-login command.
+- **Gemini login:** `chimera auth login gemini` harvested the jar the moment
+  `__Secure-1PSID` appeared — midway through Google's sign-in redirects,
+  before `__Secure-1PSIDTS` / `SIDCC` are set — so a fresh login could store
+  a jar Google already treats as signed out. Auth specs can now name
+  companion cookies to wait for (bounded, 60 s).
 - Startup hint for a missing session pointed at a removed spike script; it
   now says `chimera auth login <provider>`.
 - **ChatGPT:** answers no longer leak `<MemoryCite />` tags (accounts with
