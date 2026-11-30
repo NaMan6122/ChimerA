@@ -6,7 +6,7 @@
 #   ./scripts/dist.sh                    # version from git describe
 #
 # Produces in dist/:
-#   chimera_<ver>_<os>_<arch>.tar.gz     all three binaries + LICENSE + README
+#   chimera_<ver>_<os>_<arch>.tar.gz     all four binaries + LICENSE + README
 #   chimera_<ver>_windows_<arch>.zip     amd64 + arm64
 #   checksums.txt                        sha256 over every artifact
 #   chimera.rb                           Homebrew formula for the tap
@@ -28,14 +28,14 @@ esac
 
 LDFLAGS="-s -w -X main.version=$VERSION"
 
-# (goos goarch) pairs; every tarball packages all three binaries together.
+# (goos goarch) pairs; every tarball packages all four binaries together.
 PLATFORMS=(
     "darwin amd64"
     "darwin arm64"
     "linux  amd64"
     "linux  arm64"
 )
-BINARIES=("chimera ./cmd/chimera" "chimera-spin ./cmd/chimera-spin" "chimera-chat ./cmd/chimera-chat")
+BINARIES=("chimera ./cmd/chimera" "chimera-spin ./cmd/chimera-spin" "chimera-chat ./cmd/chimera-chat" "chimera-ask ./cmd/chimera-ask")
 
 rm -rf "$DIST"
 mkdir -p "$DIST"
@@ -58,7 +58,7 @@ build_unix() {
             go build -C "$ROOT" -trimpath -ldflags "$LDFLAGS" -o "$stage/$1" "$2"
     done
     cp "$ROOT/LICENSE" "$ROOT/README.md" "$stage/"
-    ( cd "$stage" && COPYFILE_DISABLE=1 GZIP=-n tar -czf "$DIST/$name.tar.gz" chimera chimera-spin chimera-chat LICENSE README.md )
+    ( cd "$stage" && COPYFILE_DISABLE=1 GZIP=-n tar -czf "$DIST/$name.tar.gz" chimera chimera-spin chimera-chat chimera-ask LICENSE README.md )
     rm -rf "$stage"
     printf '    %s.tar.gz (%s)\n' "$name" "$(du -h "$DIST/$name.tar.gz" | cut -f1)"
 }
@@ -129,7 +129,7 @@ class Chimera < Formula
   end
 
   def install
-    bin.install "chimera", "chimera-spin", "chimera-chat"
+    bin.install "chimera", "chimera-spin", "chimera-chat", "chimera-ask"
     # One-word backend launchers: chimera-kimi == chimera up kimi. The gateway
     # dispatches on argv[0], so these are plain symlinks to it.
     %w[chatgpt gpt qwen deepseek kimi gemini grok glm].each do |prov|
@@ -151,6 +151,7 @@ class Chimera < Formula
     assert_match version.to_s, shell_output("#{bin}/chimera -version")
     assert_match version.to_s, shell_output("#{bin}/chimera-spin -version")
     assert_match version.to_s, shell_output("#{bin}/chimera-chat -version")
+    assert_match version.to_s, shell_output("#{bin}/chimera-ask -version")
     # The launcher symlinks must resolve and dispatch (argv[0] -> provider).
     assert_match version.to_s, shell_output("#{bin}/chimera-kimi -version")
   end

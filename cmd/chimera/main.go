@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/chimera/chimera/internal/api"
+	"github.com/chimera/chimera/internal/ask"
 	"github.com/chimera/chimera/internal/browser"
 	"github.com/chimera/chimera/internal/config"
 	"github.com/chimera/chimera/internal/logging"
@@ -49,6 +51,16 @@ var log_ = logging.New("main", "./logs", "debug", true)
 var version = "dev"
 
 func main() {
+	// `chimera ask ...` is the one-shot client (same code as the standalone,
+	// stdlib-only chimera-ask binary). A `chimera-ask` symlink to this binary
+	// dispatches the same way.
+	if filepath.Base(os.Args[0]) == "chimera-ask" {
+		os.Exit(ask.Main("chimera-ask", version, os.Args[1:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "ask" {
+		os.Exit(ask.Main("chimera ask", version, os.Args[2:]))
+	}
+
 	// `chimera auth ...` manages storage-state sessions; it is not the server.
 	if len(os.Args) > 1 && os.Args[1] == "auth" {
 		runAuth(os.Args[2:])
@@ -119,6 +131,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "  setup:    chimera init                  (machine-wide settings, once)")
 		fmt.Fprintln(os.Stderr, "            chimera config                (what it resolved, and why)")
 		fmt.Fprintln(os.Stderr, "            chimera smoke                 (health, models, one real answer)")
+		fmt.Fprintln(os.Stderr, "  client:   chimera ask \"<prompt>\"         (one turn; pipe context on stdin; -s NAME continues)")
 		fmt.Fprintln(os.Stderr, "  backends: chimera up [provider|all]     (first free port in 8000-8011)")
 		fmt.Fprintln(os.Stderr, "            chimera-kimi, chimera-gpt, …  (same thing, one word)")
 		fmt.Fprintln(os.Stderr, "  auth:     chimera auth login|status|check")

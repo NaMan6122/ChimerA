@@ -5,9 +5,9 @@ from two files: [`scripts/dist.sh`](../scripts/dist.sh) (build + package) and
 [`install.sh`](../install.sh) (the curl installer). CI runs the first
 (`.github/workflows/release.yml`); users run the second.
 
-The unit of distribution is one archive per platform containing **all three
+The unit of distribution is one archive per platform containing **all four
 binaries** — `chimera` (gateway), `chimera-spin` (headless harness),
-`chimera-chat` (TUI) — plus `LICENSE` and `README.md`. They share one repo and
+`chimera-chat` (TUI), `chimera-ask` (one-shot pipe client) — plus `LICENSE` and `README.md`. They share one repo and
 one version; they are not split across packages.
 
 | Artifact | Platforms | Consumer |
@@ -50,7 +50,7 @@ layout as `./build.sh`:
 
 The `chimera-<provider>` names are symlinks to the gateway, which dispatches on
 its own `argv[0]`; they are created by `install.sh` and `./build.sh`, so the
-tarball still ships exactly three binaries.
+tarball still ships exactly four binaries.
 
 Because the layout is identical, `install.sh` and `./build.sh` can upgrade over
 each other. `CHIMERA_PREFIX` relocates it; `CHIMERA_FROM_DIR=./dist` installs
@@ -129,14 +129,14 @@ git add Formula/chimera.rb && git commit -m "chimera 0.4.0" && git push
 brew audit --formula NaMan6122/chimera/chimera   # optional but cheap
 ```
 
-The formula installs the three binaries plus the `chimera-<provider>`
+The formula installs the four binaries plus the `chimera-<provider>`
 launcher symlinks, and its `test do` asserts that a launcher resolves and
 dispatches — so a broken `argv[0]` route fails `brew test`, not a user.
 
 `livecheck` in the formula uses `strategy :github_latest`, so
 `brew livecheck chimera` reports staleness against the newest release.
 
-The formula's `test do` runs all three binaries' `-version` and asserts the
+The formula's `test do` runs all four binaries' `-version` and asserts the
 installed version matches — `brew test chimera` exercises it locally.
 
 ## 4. Verifying a release locally (before tagging)
@@ -146,7 +146,7 @@ CHIMERA_VERSION=v0.4.0-test ./scripts/dist.sh      # full cross-compile, ~1 min
 ( cd dist && shasum -a 256 -c checksums.txt )       # integrity of the set
 tar -tzf dist/chimera_0.4.0-test_darwin_arm64.tar.gz
 CHIMERA_FROM_DIR=dist CHIMERA_PREFIX=/tmp/chimera-test ./install.sh
-/tmp/chimera-test/bin/chimera -version              # all three report the stamp
+/tmp/chimera-test/bin/chimera -version              # all four report the stamp
 ruby -c dist/chimera.rb                             # formula syntax
 ```
 
@@ -154,7 +154,7 @@ ruby -c dist/chimera.rb                             # formula syntax
 
 ## 5. Why not gorereleaser / why not homebrew-core
 
-- **Hand-rolled `dist.sh`** — three binaries, five artifacts, no brew bottle
+- **Hand-rolled `dist.sh`** — four binaries, five artifacts, no brew bottle
   publishing: ~120 lines of shell with zero new dependencies, reviewable
   end-to-end, and it runs on a laptop as well as CI. goreleaser buys almost
   nothing here and adds a config dialect.

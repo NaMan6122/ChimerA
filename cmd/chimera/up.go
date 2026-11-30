@@ -248,7 +248,7 @@ func providerFromArgv0(argv0 string) string {
 	}
 	suffix := strings.TrimPrefix(base, "chimera-")
 	switch suffix {
-	case "", "chat", "spin": // chimera-chat and chimera-spin are their own binaries
+	case "", "chat", "spin", "ask": // client binaries, never a provider
 		return ""
 	}
 	return resolveProviderName(suffix)
