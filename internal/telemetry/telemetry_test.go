@@ -108,3 +108,17 @@ func TestLoginCheckAndSnapshot(t *testing.T) {
 	}
 	_ = time.Now // keep time import if unused in future edits
 }
+
+func TestSkippedProviders(t *testing.T) {
+	m := New()
+	if got := m.Skipped(); len(got) != 0 {
+		t.Fatalf("fresh metrics skipped = %+v", got)
+	}
+	m.RecordSkipped("qwen", "waf_challenge", "captcha")
+	m.RecordSkipped("chatgpt", "session_expired", "RefreshAccessTokenError")
+	m.RecordSkipped("qwen", "waf_challenge", "captcha again")
+	got := m.Skipped()
+	if len(got) != 2 || got[0].Provider != "chatgpt" || got[1].Detail != "captcha again" {
+		t.Fatalf("skipped = %+v", got)
+	}
+}

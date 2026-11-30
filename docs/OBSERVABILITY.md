@@ -5,7 +5,7 @@
 | Endpoint | Auth | Purpose |
 |---|---|---|
 | `GET /metrics` | none (like `/health`) | Prometheus exposition. In multi-tenant deploys, firewall it or scrape via the private network — it reveals per-provider request counts. |
-| `GET /v1/health/providers` | Bearer / `x-api-key` | Parallel login probe per provider: `{object:"provider_health", data:[{provider, model, up, logged_in, last_success_unix, last_check_unix, last_error}]}`. Slow probes time out (15s budget); timed-out providers keep prior state with `last_error:"probe timeout"`. |
+| `GET /v1/health/providers` | Bearer / `x-api-key` | Parallel login probe per provider: `{object:"provider_health", data:[{provider, model, up, logged_in, last_success_unix, last_check_unix, last_error}], skipped?:[{provider, class, detail}]}` — `skipped` lists providers the pool dropped at startup (not served). Slow probes time out (15s budget); timed-out providers keep prior state with `last_error:"probe timeout"`. |
 
 ## Metrics
 
@@ -59,7 +59,28 @@ a real chat turn on the account and lands in its history; `--interval` below
 10s is refused. Transports that rotate refresh tokens (kimi, glm, qwen) write
 the rotated token back to `auth_data/` — a gateway already running against the
 same directory keeps the old one in memory, so prefer running the canary
-where no gateway shares the sessions, or restart the gateway after.
+where no gateway shares the sessions, or restart the gateway after — or
+probe **through** the gateway:
+
+```bash
+chimera canary --gateway http://127.0.0.1:8000/v1 --continuity    # token: --token, CHIMERA_TOKEN, or API_TOKEN from .env
+chimera canary --gateway https://chimera.example.ts.net/v1 --interval 15m
+```
+
+With `--gateway` the canary holds no session at all: each probe is a
+non-streaming `POST /v1/chat/completions` (`model: chimera-<p>`, one
+`X-Session-Id` per probe), so the gateway's own refresh-token rotation stays
+authoritative and the canary is safe to schedule next to it — on the same
+machine or from anywhere that can reach it (e.g. the CI relay of
+docs/CI.md). The class is taken from the gateway's `error.code`; probes run
+one at a time and the gateway's own `rate_limit_exceeded` 429 (its global
+limiter, not the vendor) is retried. `all` means every `chimera-*` model in
+`/v1/models` **plus** every provider in `/v1/health/providers` `skipped` —
+a provider the gateway dropped at startup is reported as a failure with its
+class (stage `init`, "gateway skipped it at startup") instead of silently
+vanishing. A wrong token is `unreachable` with a token hint; a provider the
+gateway neither serves nor skipped is `no_session`. Gateway mode also covers
+DOM-only providers (claude), which in-process mode cannot drive.
 
 With `--interval`, each round is published on the canary's own listener
 (`--metrics-addr`, default `127.0.0.1:9469`; `/metrics` Prometheus, `/canary`

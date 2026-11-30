@@ -58,6 +58,16 @@ const (
 // per class and for docs).
 var Classes = []Class{OK, SessionExpired, ProtocolDrift, Entitlement, WAFChallenge, RateLimited, Unreachable, NoSession}
 
+// IsClass reports whether c is one of Classes.
+func IsClass(c Class) bool {
+	for _, k := range Classes {
+		if k == c {
+			return true
+		}
+	}
+	return false
+}
+
 // Markers are matched against the lower-cased error text. They exist because
 // many failures cross package boundaries flattened to a string (the gateway
 // error path, a %v wrap, a vendor message embedded in an HTTP body), so the
@@ -157,6 +167,10 @@ var (
 func Classify(err error) Class {
 	if err == nil {
 		return OK
+	}
+	var gerr *GatewayError
+	if errors.As(err, &gerr) && gerr.Class != "" {
+		return gerr.Class // already classified by (or on the way to) the gateway
 	}
 	switch {
 	case errors.Is(err, fs.ErrNotExist), errors.Is(err, webapi.ErrNoSession):
