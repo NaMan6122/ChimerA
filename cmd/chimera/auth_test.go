@@ -2,9 +2,11 @@ package main
 
 import (
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chimera/chimera/internal/config"
 	"github.com/chimera/chimera/internal/providers/webapi"
@@ -70,5 +72,37 @@ func TestKimiAuthSpecUsesKimiWebURLWithoutMutatingCallerConfig(t *testing.T) {
 	}
 	if cfg.KimiURL != "https://www.kimi.com" {
 		t.Fatalf("caller cfg.KimiURL mutated to %q", cfg.KimiURL)
+	}
+}
+
+func TestWaitForCompanionsWaitsForLateCookies(t *testing.T) {
+	calls := 0
+	list := func() ([]string, error) {
+		calls++
+		if calls < 3 { // mid sign-in: the session cookie exists, its companions do not yet
+			return []string{"__Secure-1PSID", "SAPISID"}, nil
+		}
+		return []string{"__Secure-1PSID", "SAPISID", "__Secure-1PSIDTS", "SIDCC"}, nil
+	}
+	if missing := waitForCompanions(list, []string{"__Secure-1PSIDTS", "SIDCC"}, time.Second, time.Millisecond); missing != nil {
+		t.Fatalf("missing = %v, want none", missing)
+	}
+	if calls != 3 {
+		t.Fatalf("polled %d times, want 3", calls)
+	}
+}
+
+func TestWaitForCompanionsGivesUpWithMissingList(t *testing.T) {
+	list := func() ([]string, error) { return []string{"__Secure-1PSID"}, nil }
+	missing := waitForCompanions(list, []string{"__Secure-1PSIDTS"}, 5*time.Millisecond, time.Millisecond)
+	if len(missing) != 1 || missing[0] != "__Secure-1PSIDTS" {
+		t.Fatalf("missing = %v", missing)
+	}
+}
+
+func TestGeminiAuthSpecWaitsForPSIDTS(t *testing.T) {
+	spec := authSpecs[config.ProviderGemini]
+	if !slices.Contains(spec.Companions, "__Secure-1PSIDTS") {
+		t.Fatalf("gemini spec must wait for __Secure-1PSIDTS, got %v", spec.Companions)
 	}
 }

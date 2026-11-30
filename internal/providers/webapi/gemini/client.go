@@ -72,7 +72,7 @@ type Client struct {
 	thinking bool
 
 	// Scraped per session; both rotate together (spec 013 §2).
-	nonce     string // SNlM0e → form field "at"
+	nonce      string // SNlM0e → form field "at"
 	buildLabel string // cfb2h → query param "bl"
 	scrapedAt  time.Time
 	rotatedAt  time.Time
@@ -134,8 +134,6 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 	return c.http.Do(req)
 }
 
-
-
 // sapisidAuth builds the SAPISIDHASH Authorization header Google's first-party
 // frontends send: SAPISIDHASH <ts>_<sha1("<ts> <SAPISID> <origin>")>.
 func sapisidAuth(ts int64, sapSID, origin string) string {
@@ -173,6 +171,12 @@ func (c *Client) ScrapeNonce() error {
 	}
 	if resp.StatusCode != 200 {
 		return &webapi.HTTPError{Status: resp.StatusCode, Body: snippet(raw)}
+	}
+	// A dead jar is redirected to the Google sign-in page, which ALSO carries
+	// an SNlM0e (and the identity UI's own cfb2h) — so a nonce alone proves
+	// nothing. Every turn then answers 400 [["e",4,…]] (measured 2026-12).
+	if u := resp.Request.URL; strings.HasSuffix(u.Host, "accounts.google.com") || strings.Contains(u.Path, "/signin") {
+		return fmt.Errorf("%w: /app redirected to the Google sign-in page — re-export with `chimera auth login gemini`", webapi.ErrSessionExpired)
 	}
 	html := string(raw)
 	nonce := firstMatch(nonceRe, html)
@@ -547,7 +551,7 @@ func isAllDigits(s string) bool {
 // cleanText strips the web client's tool-call residue: code-reference fences
 // and card_content links that leak into answers.
 var (
-	codeRefRe = regexp.MustCompile("(?s)```[a-z]*code_reference&code_event_index=[0-9]+```")
+	codeRefRe  = regexp.MustCompile("(?s)```[a-z]*code_reference&code_event_index=[0-9]+```")
 	cardLinkRe = regexp.MustCompile(`https://[a-z.]*googleusercontent\.com/card_content/[^ )]*`)
 )
 

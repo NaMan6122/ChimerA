@@ -30,6 +30,7 @@ const (
 	conversationsNewPath     = "/rest/app-chat/conversations/new"
 	conversationsRespondPath = "/rest/app-chat/conversations/%s/responses"
 	rateLimitsPath           = "/rest/rate-limits"
+	modesPath                = "/rest/modes"
 
 	// userAgent matches a current desktop Chrome; Cloudflare binds
 	// cf_clearance to the harvesting UA, so a mismatched constant would make
@@ -106,8 +107,9 @@ func sortStrings(s []string) {
 // statsigFallback generates the accepted legacy fallback header: base64
 // (std, padded) of a JS TypeError line. Verified upstream against live sso
 // tokens (chenyme/grok2api commit 7015258); two shapes exist, both generated:
-//   x1:TypeError: Cannot read properties of null (reading 'children["<r5>"]')   r5 ∈ [a-z0-9]{5}
-//   x1:TypeError: Cannot read properties of undefined (reading '<r10>')         r10 ∈ [a-z]{10}
+//
+//	x1:TypeError: Cannot read properties of null (reading 'children["<r5>"]')   r5 ∈ [a-z0-9]{5}
+//	x1:TypeError: Cannot read properties of undefined (reading '<r10>')         r10 ∈ [a-z]{10}
 func statsigFallback(r *rand.Rand) string {
 	const lower = "abcdefghijklmnopqrstuvwxyz"
 	const alnum = lower + "0123456789"
@@ -130,7 +132,7 @@ func statsigFallback(r *rand.Rand) string {
 // deviceEnvInfo mirrors the web client's window geometry (aurora values).
 func deviceEnvInfo() map[string]any {
 	return map[string]any{
-		"darkModeEnabled": false,
+		"darkModeEnabled":  false,
 		"devicePixelRatio": 1,
 		"screenHeight":     1080,
 		"screenWidth":      1920,
@@ -171,11 +173,11 @@ func buildPayload(message, modeID, responseID string) map[string]any {
 		// keep working across calls — continuity over tidiness.
 		"temporary": false,
 		"toolOverrides": map[string]any{
-			"gmailSearch":          false,
-			"googleCalendarSearch": false,
-			"outlookSearch":        false,
+			"gmailSearch":           false,
+			"googleCalendarSearch":  false,
+			"outlookSearch":         false,
 			"outlookCalendarSearch": false,
-			"googleDriveSearch":    false,
+			"googleDriveSearch":     false,
 		},
 	}
 	if responseID != "" {
@@ -208,6 +210,65 @@ func (c *Client) doJSON(path string, payload map[string]any) (*http.Response, []
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	resp.Body.Close()
 	return resp, raw, err
+}
+
+// ResolveMode asks /rest/modes which chat modes this account may use and, if
+// the configured one is locked behind a subscription tier, switches to the
+// server's defaultModeId. Measured 2026-12: free accounts get only "fast";
+// "auto" and "expert" require SuperGrok Lite, "heavy" SuperGrok Heavy — and a
+// locked mode answers 403 "Model is not found", not an entitlement error.
+// Best-effort: on any failure the configured mode is kept unchanged.
+func (c *Client) ResolveMode() (from, to string, err error) {
+	from = c.modeID
+	resp, raw, err := c.doJSON(modesPath, map[string]any{})
+	if err != nil {
+		return from, from, err
+	}
+	if resp.StatusCode != 200 {
+		return from, from, &webapi.HTTPError{Status: resp.StatusCode, Body: snippet(raw)}
+	}
+	to, err = pickMode(raw, from)
+	if err != nil {
+		return from, from, err
+	}
+	c.modeID = to
+	return from, to, nil
+}
+
+// pickMode keeps want when the account has it, else the server default, else
+// the first available mode known to this transport.
+func pickMode(body []byte, want string) (string, error) {
+	var doc struct {
+		Modes []struct {
+			ID           string `json:"id"`
+			Availability struct {
+				Available *struct{} `json:"available"`
+			} `json:"availability"`
+		} `json:"modes"`
+		DefaultModeID string `json:"defaultModeId"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil || len(doc.Modes) == 0 {
+		return want, fmt.Errorf("unrecognized modes body: %s", snippet(body))
+	}
+	available := map[string]bool{}
+	var first string
+	for _, m := range doc.Modes {
+		if m.Availability.Available != nil && modeIDs[m.ID] {
+			available[m.ID] = true
+			if first == "" {
+				first = m.ID
+			}
+		}
+	}
+	switch {
+	case available[want]:
+		return want, nil
+	case available[doc.DefaultModeID]:
+		return doc.DefaultModeID, nil
+	case first != "":
+		return first, nil
+	}
+	return want, fmt.Errorf("no chat mode available to this account")
 }
 
 // RateLimits probes the session with the quota endpoint — a cheap
@@ -322,7 +383,7 @@ func inBandError(code int, message string) error {
 	case strings.Contains(lower, "anti-bot"):
 		return fmt.Errorf("%w: grok anti-bot (code %d: %s)", webapi.ErrWAF, code, message)
 	case strings.Contains(lower, "model is not found") || strings.Contains(lower, "model not found"):
-		return fmt.Errorf("grok model unavailable for this account (modeId %q?): %s", "see GROK_WEB_MODEL", message)
+		return fmt.Errorf("grok mode unavailable for this account (GROK_WEB_MODEL; free accounts get \"fast\" only): %s", message)
 	case code == 8 || strings.Contains(lower, "too many requests") || strings.Contains(lower, "rate limit"):
 		return &webapi.HTTPError{Status: 429, Body: message}
 	case strings.Contains(lower, "usage limit") || strings.Contains(lower, "usage quota"):
@@ -390,7 +451,7 @@ type ResponseBody struct {
 type frame struct {
 	Result *struct {
 		*ResponseBody // continuation shape: result.token, result.userResponse, …
-		Conversation *struct {
+		Conversation  *struct {
 			ConversationID string `json:"conversationId"`
 		} `json:"conversation"`
 		Response *ResponseBody `json:"response"` // new-conversation shape
