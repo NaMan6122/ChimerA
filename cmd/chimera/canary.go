@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -33,6 +34,7 @@ import (
 )
 
 const canaryUsage = `Usage: chimera canary [provider|all] [--json] [--continuity] [--timeout dur]
+                      [--gateway URL [--token T]]
                       [--interval dur [--metrics-addr host:port]] [-v]
 
 Sends one real minimal turn to each provider that has a session and classifies
@@ -52,11 +54,20 @@ same code path as PROVIDER=all); no gateway needs to be running. This makes
 real vendor calls: each probe is one chat turn (two with --continuity) on the
 account behind the session, and appears in that account's history.
 
+With --gateway the turns go THROUGH a running gateway instead
+(/v1/chat/completions + X-Session-Id), one provider at a time. Use this beside
+any long-lived gateway: only the gateway touches the credentials, and it can
+also probe providers the in-process mode cannot (claude, via DOM). With
+"all", providers the gateway skipped at startup (dead session at boot) are
+reported as failures from its /v1/health/providers instead of vanishing.
+
 Flags:
   --json             machine-readable output (one JSON document per round)
   --continuity       add a second turn on the same thread that must recall a
                      codeword planted by the first (proves upstream threading)
   --timeout <dur>    per-provider budget for init + turns (default 90s)
+  --gateway <url>    probe through a running gateway (e.g. http://127.0.0.1:8000/v1)
+  --token <t>        gateway bearer (default $CHIMERA_TOKEN, then API_TOKEN)
   --interval <dur>   loop forever, one round per interval, and serve metrics
   --metrics-addr     where --interval serves /metrics and /canary
                      (default 127.0.0.1:9469; "" disables)
@@ -66,10 +77,10 @@ Exit status: 0 when every probed provider is ok, 1 otherwise, 2 on usage
 errors. With "all" (the default), providers without a session file are listed
 as no_session but do not fail the run; naming a provider without one does.
 
-Caution: transports that rotate refresh tokens on use (kimi, glm, qwen) write
-the rotated token back to the session file. A gateway already running against
-the same AUTH_DIR keeps the old token in memory, so a canary round can strand
-it. Run the canary against an idle AUTH_DIR, or restart the gateway after.
+Caution (in-process mode): transports that rotate refresh tokens on use (kimi,
+glm, qwen) write the rotated token back to the session file. A gateway already
+running against the same AUTH_DIR keeps the old token in memory, so a canary
+round can strand it. Beside a running gateway, use --gateway.
 `
 
 // canaryOptions is the parsed command line.
@@ -81,6 +92,8 @@ type canaryOptions struct {
 	Interval    time.Duration
 	MetricsAddr string
 	Verbose     bool
+	Gateway     string
+	Token       string
 }
 
 // parseCanaryArgs accepts the provider anywhere among the flags:
@@ -95,6 +108,8 @@ func parseCanaryArgs(args []string) (canaryOptions, error) {
 	fs.DurationVar(&o.Interval, "interval", 0, "")
 	fs.StringVar(&o.MetricsAddr, "metrics-addr", "127.0.0.1:9469", "")
 	fs.BoolVar(&o.Verbose, "v", false, "")
+	fs.StringVar(&o.Gateway, "gateway", "", "")
+	fs.StringVar(&o.Token, "token", "", "")
 
 	var positional []string
 	rest := args
@@ -140,6 +155,151 @@ func canaryTargets(target string) (names []string, explicit bool, err error) {
 		target, strings.Join(registered, ", "))
 }
 
+// gatewayLimiterWait spaces retries when the gateway's own limiter (one
+// request per RATE_LIMIT_SECONDS across every /v1 path) answers 429.
+var gatewayLimiterWait = 2500 * time.Millisecond
+
+// gatewayGet GETs base+path, retrying the gateway's own 429s a few times.
+func gatewayGet(base, path, token string) (int, []byte, error) {
+	client := &http.Client{Timeout: 15 * time.Second}
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequest(http.MethodGet, strings.TrimRight(base, "/")+path, nil)
+		if err != nil {
+			return 0, nil, fmt.Errorf("--gateway: %v", err)
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, nil, fmt.Errorf("gateway %s unreachable: %v", base, err)
+		}
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusTooManyRequests && attempt < 4 {
+			time.Sleep(gatewayLimiterWait)
+			continue
+		}
+		return resp.StatusCode, b, nil
+	}
+}
+
+// gatewayTargets asks the gateway which providers it serves (one GET
+// /v1/models — that endpoint is throttled, so it is not repeated per probe)
+// and which it skipped at startup (GET /v1/health/providers "skipped"). A
+// skipped provider becomes a failing result instead of silently vanishing
+// from "all".
+func gatewayTargets(base, token, target string) (names []string, skipped []canary.Result, explicit bool, err error) {
+	status, body, err := gatewayGet(base, "/models", token)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if status != http.StatusOK {
+		return nil, nil, false, fmt.Errorf("gateway %s/models answered HTTP %d: %s", base, status, clipBody(body))
+	}
+	var doc struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil, nil, false, fmt.Errorf("gateway %s/models: %v", base, err)
+	}
+	for _, m := range doc.Data {
+		if n, ok := strings.CutPrefix(m.ID, "chimera-"); ok {
+			names = append(names, n)
+		}
+	}
+	// Best effort: an older gateway has no "skipped" list.
+	for _, r := range gatewaySkipped(base, token) {
+		if target == "all" || r.Provider == target {
+			skipped = append(skipped, r)
+		}
+	}
+
+	if target == "all" {
+		if len(names) == 0 && len(skipped) == 0 {
+			return nil, nil, false, fmt.Errorf("gateway %s serves no chimera-* models", base)
+		}
+		return names, skipped, false, nil
+	}
+	for _, n := range names {
+		if n == target {
+			return []string{n}, nil, true, nil
+		}
+	}
+	if len(skipped) > 0 {
+		return nil, skipped, true, nil
+	}
+	return nil, nil, true, fmt.Errorf("gateway %s does not serve chimera-%s (it serves: %s)", base, target, strings.Join(names, ", "))
+}
+
+// gatewaySkipped reads the providers the gateway's pool skipped at startup.
+func gatewaySkipped(base, token string) []canary.Result {
+	status, body, err := gatewayGet(base, "/health/providers", token)
+	if err != nil || status != http.StatusOK {
+		return nil
+	}
+	var doc struct {
+		Skipped []struct {
+			Provider string `json:"provider"`
+			Class    string `json:"class"`
+			Detail   string `json:"detail"`
+		} `json:"skipped"`
+	}
+	if json.Unmarshal(body, &doc) != nil {
+		return nil
+	}
+	var out []canary.Result
+	for _, s := range doc.Skipped {
+		class := canary.Class(s.Class)
+		if !canary.IsClass(class) || class == canary.OK {
+			class = canary.ProtocolDrift
+		}
+		out = append(out, canary.Result{
+			Provider: s.Provider,
+			Class:    class,
+			Stage:    "init",
+			Detail:   "gateway skipped it at startup (restart the gateway after fixing): " + s.Detail,
+			Hint:     canary.Hint(class, s.Provider),
+		})
+	}
+	return out
+}
+
+// withSkipped stamps the gateway-skipped results with this round's time and
+// merges them into the probed results, sorted by provider.
+func withSkipped(results, skipped []canary.Result) []canary.Result {
+	if len(skipped) == 0 {
+		return results
+	}
+	now := time.Now().UTC()
+	out := append([]canary.Result(nil), results...)
+	for _, r := range skipped {
+		r.At = now
+		out = append(out, r)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Provider < out[j].Provider })
+	return out
+}
+
+func clipBody(b []byte) string {
+	s := strings.TrimSpace(string(b))
+	if len(s) > 512 {
+		s = s[:512] + "…"
+	}
+	return s
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 // runCanary handles `chimera canary ...` and exits.
 func runCanary(args []string) {
 	opts, err := parseCanaryArgs(args)
@@ -151,33 +311,45 @@ func runCanary(args []string) {
 		fmt.Fprintf(os.Stderr, "%v\n\n%s", err, canaryUsage)
 		os.Exit(2)
 	}
-	names, explicit, err := canaryTargets(opts.Target)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
-	}
-
 	cfg, err := config.Load()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "config:", err)
 		os.Exit(1)
 	}
+
+	var (
+		names    []string
+		skipped  []canary.Result
+		explicit bool
+	)
+	if opts.Gateway != "" {
+		if opts.Token == "" {
+			opts.Token = firstNonEmpty(os.Getenv("CHIMERA_TOKEN"), cfg.APIToken)
+		}
+		names, skipped, explicit, err = gatewayTargets(opts.Gateway, opts.Token, opts.Target)
+	} else {
+		names, explicit, err = canaryTargets(opts.Target)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 	// Provider loggers go to LOG_DIR only unless -v: stdout is the report.
 	logging.Configure(cfg.LogDir, cfg.LogLevel, opts.Verbose)
 
-	probe := canary.Options{Continuity: opts.Continuity, Timeout: opts.Timeout}
+	probe := canary.Options{Continuity: opts.Continuity, Timeout: opts.Timeout, Gateway: opts.Gateway, Token: opts.Token}
 
 	if opts.Interval == 0 {
-		results := canary.Run(cfg, names, probe)
+		results := withSkipped(canary.Run(cfg, names, probe), skipped)
 		writeCanary(os.Stdout, results, opts)
 		os.Exit(canaryExitCode(results, explicit))
 	}
-	runCanaryLoop(cfg, names, probe, opts)
+	runCanaryLoop(cfg, names, skipped, probe, opts)
 }
 
 // runCanaryLoop probes every interval until SIGINT/SIGTERM, publishing each
 // round as Prometheus metrics (and the raw results at /canary).
-func runCanaryLoop(cfg *config.Config, names []string, probe canary.Options, opts canaryOptions) {
+func runCanaryLoop(cfg *config.Config, names []string, skipped []canary.Result, probe canary.Options, opts canaryOptions) {
 	var (
 		mu   sync.RWMutex
 		last []canary.Result
@@ -206,7 +378,7 @@ func runCanaryLoop(cfg *config.Config, names []string, probe canary.Options, opt
 	for {
 		// A round can take up to --timeout; Ctrl-C must not wait for it.
 		round := make(chan []canary.Result, 1)
-		go func() { round <- canary.Run(cfg, names, probe) }()
+		go func() { round <- withSkipped(canary.Run(cfg, names, probe), skipped) }()
 		var results []canary.Result
 		select {
 		case <-ctx.Done():

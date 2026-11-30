@@ -7,6 +7,7 @@ package telemetry
 
 import (
 	"net/http"
+	"sort"
 	"sync"
 	"time"
 
@@ -66,6 +67,7 @@ type Metrics struct {
 	mu          sync.Mutex
 	lastSuccess map[string]time.Time
 	lastCheck   map[string]ProviderCheck
+	skipped     map[string]SkippedProvider
 }
 
 // New builds a fully-registered Metrics instance on its own registry.
@@ -74,6 +76,7 @@ func New() *Metrics {
 		reg:         prometheus.NewRegistry(),
 		lastSuccess: make(map[string]time.Time),
 		lastCheck:   make(map[string]ProviderCheck),
+		skipped:     make(map[string]SkippedProvider),
 	}
 	m.ChatRequests = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "chimera_chat_requests_total",
@@ -172,6 +175,34 @@ func (m *Metrics) RecordLoginCheck(provider string, loggedIn bool, errStr string
 	} else {
 		m.ProviderUp.WithLabelValues(provider).Set(0)
 	}
+}
+
+// SkippedProvider is a provider the gateway is NOT serving because its startup
+// login probe failed. Without this list a dropped provider simply vanishes
+// from /v1/models — and from any monitor that enumerates it.
+type SkippedProvider struct {
+	Provider string `json:"provider"`
+	Class    string `json:"class"`
+	Detail   string `json:"detail"`
+}
+
+// RecordSkipped notes a provider the pool skipped at startup.
+func (m *Metrics) RecordSkipped(provider, class, detail string) {
+	m.mu.Lock()
+	m.skipped[provider] = SkippedProvider{Provider: provider, Class: class, Detail: detail}
+	m.mu.Unlock()
+}
+
+// Skipped lists skipped providers, sorted by name.
+func (m *Metrics) Skipped() []SkippedProvider {
+	m.mu.Lock()
+	out := make([]SkippedProvider, 0, len(m.skipped))
+	for _, s := range m.skipped {
+		out = append(out, s)
+	}
+	m.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].Provider < out[j].Provider })
+	return out
 }
 
 // RecordSuccess stores last-success state for health snapshots.
@@ -322,6 +353,12 @@ func ObservePowSolve(provider string, d time.Duration) {
 func RecordLoginCheck(provider string, loggedIn bool, errStr string) {
 	Default.RecordLoginCheck(provider, loggedIn, errStr)
 }
+
+// RecordSkipped notes a skipped provider on Default.
+func RecordSkipped(provider, class, detail string) { Default.RecordSkipped(provider, class, detail) }
+
+// Skipped lists Default's skipped providers.
+func Skipped() []SkippedProvider { return Default.Skipped() }
 
 // RecordSuccess stores last-success state on Default.
 func RecordSuccess(provider string) {

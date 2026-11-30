@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"github.com/chimera/chimera/internal/telemetry"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -756,4 +757,32 @@ func TestChatCompletionsStreamPreservesMultiByteUTF8Runes(t *testing.T) {
 func mustJSON(s string) []byte {
 	b, _ := json.Marshal(s)
 	return b
+}
+
+func TestProvidersHealthListsSkipped(t *testing.T) {
+	prev := telemetry.Default
+	telemetry.Default = telemetry.New()
+	t.Cleanup(func() { telemetry.Default = prev })
+
+	srv := NewServer(testConfig(), &mockProvider{name: "deepseek", modelID: "chimera-deepseek"})
+	get := func() map[string]json.RawMessage {
+		req := httptest.NewRequest("GET", "/v1/health/providers", nil)
+		req.Header.Set("Authorization", "Bearer testtoken")
+		w := httptest.NewRecorder()
+		srv.Router().ServeHTTP(w, req)
+		var doc map[string]json.RawMessage
+		if err := json.Unmarshal(w.Body.Bytes(), &doc); err != nil {
+			t.Fatalf("unmarshal: %v body %s", err, w.Body.String())
+		}
+		return doc
+	}
+	if _, ok := get()["skipped"]; ok {
+		t.Fatal("no skipped providers: the field must be omitted")
+	}
+	telemetry.RecordSkipped("chatgpt", "session_expired", "RefreshAccessTokenError")
+	var skipped []telemetry.SkippedProvider
+	if err := json.Unmarshal(get()["skipped"], &skipped); err != nil || len(skipped) != 1 ||
+		skipped[0].Provider != "chatgpt" || skipped[0].Class != "session_expired" {
+		t.Fatalf("skipped = %+v (%v)", skipped, err)
+	}
 }

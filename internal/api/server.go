@@ -597,10 +597,17 @@ func (s *Server) handleProvidersHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	doc := map[string]interface{}{
 		"object": "provider_health",
 		"data":   entries,
-	})
+	}
+	// Providers the pool skipped at startup are not in data (they are not
+	// served); list them so monitors see a dropped provider fail instead of
+	// silently disappearing.
+	if skipped := telemetry.Skipped(); len(skipped) > 0 {
+		doc["skipped"] = skipped
+	}
+	json.NewEncoder(w).Encode(doc)
 }
 
 // providerHealthEntry extends the telemetry snapshot with the optional

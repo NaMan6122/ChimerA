@@ -32,8 +32,10 @@ func TestMonitorStartReadStop(t *testing.T) {
 	}
 
 	// read eventually sees the echo output AND the exit (poll until the
-	// process has finished: the output can land before bash exits).
-	deadline := time.Now().Add(3 * time.Second)
+	// process has finished: the output can land before bash exits). 10s, not
+	// 3s: under -race on a loaded CI runner bash's exit was observed >3s late
+	// (PR #18) although the output had already arrived.
+	deadline := time.Now().Add(10 * time.Second)
 	var read string
 	for time.Now().Before(deadline) {
 		read = execTool(t, e, "monitor", `{"action":"read","id":1}`)

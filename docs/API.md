@@ -44,6 +44,12 @@ Per-provider login + quota snapshot for status pages and alerting. Requires auth
   key at all.
 - `last_error` is set when the last probe failed; `last_success_unix` /
   `last_check_unix` are unix seconds, omitted until the first event.
+- `skipped` (present only when non-empty) lists providers the
+  `PROVIDER=all` pool **dropped at startup** because their login probe
+  failed: `[{"provider":"chatgpt","class":"session_expired","detail":"…"}]`.
+  They are not served, so they are absent from `data` and `/v1/models`;
+  `class` is a canary class (docs/OBSERVABILITY.md). Fix the session and
+  restart the gateway to bring them back.
 
 ### `GET /v1/models`
 Lists the active provider's model.

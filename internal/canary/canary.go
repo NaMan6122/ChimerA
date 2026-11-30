@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"github.com/chimera/chimera/internal/config"
+	"github.com/chimera/chimera/internal/providers"
 	"github.com/chimera/chimera/internal/providers/webapi"
 )
 
@@ -34,6 +35,15 @@ type Options struct {
 	Timeout time.Duration
 	// Codeword overrides the random continuity codeword (tests).
 	Codeword string
+	// Gateway, when set (an OpenAI base URL such as
+	// http://127.0.0.1:8000/v1), probes THROUGH that running gateway instead
+	// of driving transports in-process. Use it beside a long-lived gateway:
+	// in-process probes refresh rotating credentials (kimi, glm, qwen) and
+	// can strand the gateway's in-memory copy; through the gateway only one
+	// process ever holds them. It can also reach DOM-only providers (claude).
+	Gateway string
+	// Token is the gateway bearer (Gateway mode only).
+	Token string
 }
 
 // Result is one provider's probe outcome. It never carries credential
@@ -64,9 +74,16 @@ func (r Result) OK() bool { return r.Class == OK }
 func (r Result) Latency() time.Duration { return r.latency }
 
 // Run probes every named provider in parallel (distinct vendors, distinct
-// accounts) and returns results in the order of names.
+// accounts) and returns results in the order of names. Through a gateway the
+// probes run one at a time: the gateway has one global rate limiter.
 func Run(cfg *config.Config, names []string, opts Options) []Result {
 	out := make([]Result, len(names))
+	if opts.Gateway != "" {
+		for i, n := range names {
+			out[i] = Probe(cfg, n, opts)
+		}
+		return out
+	}
 	var wg sync.WaitGroup
 	for i, n := range names {
 		wg.Add(1)
@@ -96,20 +113,13 @@ func Probe(cfg *config.Config, name string, opts Options) Result {
 		return r
 	}
 
-	sessPath := cfg.SessionPath(name)
-	if _, err := os.Stat(sessPath); err != nil {
-		res.Class, res.Stage = NoSession, "session"
-		if errors.Is(err, os.ErrNotExist) {
-			res.Detail = "no session file at " + sessPath
-		} else {
-			res.Detail = clip(err.Error())
-		}
-		return finish(res)
-	}
-	ctor, ok := webapi.Lookup(name)
-	if !ok {
-		res.Class, res.Stage = NoSession, "session"
-		res.Detail = fmt.Sprintf("%s has no browserless transport (registered: %s)", name, strings.Join(webapi.Registered(), ", "))
+	var t turner
+	if opts.Gateway != "" {
+		t = newGatewayTurner(opts.Gateway, opts.Token, name)
+	} else if r, ok := inProcessTurner(cfg, name); ok {
+		t = r.t
+	} else {
+		res.Class, res.Stage, res.Detail = r.res.Class, r.res.Stage, r.res.Detail
 		return finish(res)
 	}
 
@@ -127,7 +137,7 @@ func Probe(cfg *config.Config, name string, opts Options) Result {
 		stageMu.Unlock()
 	}
 	go func() {
-		done <- drive(cfg, name, ctor, opts, setStage)
+		done <- drive(t, opts, setStage)
 	}()
 
 	select {
@@ -146,25 +156,74 @@ func Probe(cfg *config.Config, name string, opts Options) Result {
 	}
 }
 
-// drive runs init + turn(s). It returns a Result without timing totals.
-func drive(cfg *config.Config, name string, ctor webapi.Constructor, opts Options, setStage func(string)) Result {
-	var r Result
+// turner is what a probe needs from a provider: a login step and turns on a
+// thread. In-process it is the browserless transport; through a gateway it is
+// /v1/chat/completions with X-Session-Id.
+type turner interface {
+	Init() error
+	Send(prompt, threadID string) (string, error)
+}
 
+type preflight struct {
+	t   turner
+	res Result
+}
+
+// inProcessTurner checks the session file and the transport registry, then
+// wraps the transport the way the PROVIDER=all pool builds it.
+func inProcessTurner(cfg *config.Config, name string) (preflight, bool) {
+	var res Result
+	sessPath := cfg.SessionPath(name)
+	if _, err := os.Stat(sessPath); err != nil {
+		res.Class, res.Stage = NoSession, "session"
+		if errors.Is(err, os.ErrNotExist) {
+			res.Detail = "no session file at " + sessPath
+		} else {
+			res.Detail = clip(err.Error())
+		}
+		return preflight{res: res}, false
+	}
+	ctor, ok := webapi.Lookup(name)
+	if !ok {
+		res.Class, res.Stage = NoSession, "session"
+		res.Detail = fmt.Sprintf("%s has no browserless transport (registered: %s)", name, strings.Join(webapi.Registered(), ", "))
+		return preflight{res: res}, false
+	}
 	// Isolate the provider's config the way the pool does, so SessionPath
 	// and ProviderURL never see "all".
 	child := *cfg
 	child.Provider = name
-	p := ctor(&child)
+	return preflight{t: &transportTurner{p: ctor(&child), cfg: &child}}, true
+}
+
+type transportTurner struct {
+	p   providers.Provider
+	cfg *config.Config
+}
+
+func (t *transportTurner) Init() error { return t.p.Init(nil, t.cfg) }
+
+func (t *transportTurner) Send(prompt, threadID string) (string, error) {
+	resp, err := t.p.SendMessage(prompt, threadID)
+	if err != nil || resp == nil {
+		return "", err
+	}
+	return resp.Message, nil
+}
+
+// drive runs init + turn(s). It returns a Result without timing totals.
+func drive(p turner, opts Options, setStage func(string)) Result {
+	var r Result
 
 	t0 := time.Now()
-	err := p.Init(nil, &child)
+	err := p.Init()
 	r.InitMS = time.Since(t0).Milliseconds()
 	if err != nil {
 		r.Class, r.Stage, r.Detail = Classify(err), "init", clip(err.Error())
 		return r
 	}
 
-	threadID := fmt.Sprintf("canary-%s-%d", name, time.Now().UnixNano())
+	threadID := fmt.Sprintf("canary-%d", time.Now().UnixNano())
 	prompt := opts.Prompt
 	if prompt == "" {
 		prompt = DefaultPrompt
@@ -179,16 +238,13 @@ func drive(cfg *config.Config, name string, ctor webapi.Constructor, opts Option
 
 	setStage("turn")
 	t1 := time.Now()
-	resp, err := p.SendMessage(prompt, threadID)
+	answer, err := p.Send(prompt, threadID)
 	r.TurnMS = time.Since(t1).Milliseconds()
 	if err != nil {
 		r.Class, r.Stage, r.Detail = Classify(err), "turn", clip(err.Error())
 		return r
 	}
-	answer := ""
-	if resp != nil {
-		answer = strings.TrimSpace(resp.Message)
-	}
+	answer = strings.TrimSpace(answer)
 	if answer == "" {
 		r.Class, r.Stage, r.Detail = ProtocolDrift, "turn", "the turn succeeded but the answer was empty"
 		return r
@@ -200,16 +256,13 @@ func drive(cfg *config.Config, name string, ctor webapi.Constructor, opts Option
 
 	setStage("continuity")
 	t2 := time.Now()
-	resp, err = p.SendMessage("What was the codeword I asked you to remember? Reply with only the codeword.", threadID)
+	recall, err := p.Send("What was the codeword I asked you to remember? Reply with only the codeword.", threadID)
 	r.RecallMS = time.Since(t2).Milliseconds()
 	if err != nil {
 		r.Class, r.Stage, r.Detail = Classify(err), "continuity", clip(err.Error())
 		return r
 	}
-	recall := ""
-	if resp != nil {
-		recall = strings.TrimSpace(resp.Message)
-	}
+	recall = strings.TrimSpace(recall)
 	remembered := strings.Contains(normalize(recall), normalize(codeword))
 	r.Continuity = &remembered
 	if !remembered {

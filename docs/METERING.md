@@ -16,7 +16,7 @@ a typo must never silently open or misattribute a gateway. Present the key via
 
 ## Usage recording
 
-Every provider attempt (success, `send_error`, `lock_timeout`) appends one row to
+Every provider attempt (success, provider error, `lock_timeout`) appends one row to
 SQLite (`METER_DB`, default `./logs/usage.db`; empty disables → `/v1/usage` is 503):
 
 ```

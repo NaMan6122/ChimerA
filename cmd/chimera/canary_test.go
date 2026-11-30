@@ -3,7 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -115,5 +119,75 @@ func TestRenderCanaryAndJSON(t *testing.T) {
 	}
 	if doc.OK || len(doc.Results) != 3 || doc.Results[1].Class != "session_expired" || doc.Results[0].LatencyMS != 2300 {
 		t.Fatalf("unexpected doc: %+v", doc)
+	}
+}
+
+func TestGatewayTargets(t *testing.T) {
+	gatewayLimiterWait = time.Millisecond
+	var limited atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/v1/models":
+			io.WriteString(w, `{"object":"list","data":[{"id":"chimera-chatgpt"},{"id":"chimera-claude"},{"id":"gpt-4o"}]}`)
+		case "/v1/health/providers":
+			// The gateway's global limiter answers the second call of a pair.
+			if limited.CompareAndSwap(false, true) {
+				w.WriteHeader(http.StatusTooManyRequests)
+				io.WriteString(w, `{"error":{"type":"rate_limit_exceeded"}}`)
+				return
+			}
+			limited.Store(false)
+			io.WriteString(w, `{"object":"provider_health","data":[],"skipped":[{"provider":"kimi","class":"session_expired","detail":"refresh: 401"},{"provider":"qwen","class":"bogus","detail":"x"}]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	names, skipped, explicit, err := gatewayTargets(srv.URL+"/v1", "tok", "all")
+	if err != nil || explicit || strings.Join(names, ",") != "chatgpt,claude" {
+		t.Fatalf("all = %v %v %v", names, explicit, err)
+	}
+	if len(skipped) != 2 || skipped[0].Provider != "kimi" || skipped[0].Class != canary.SessionExpired ||
+		!strings.Contains(skipped[0].Detail, "skipped it at startup") || skipped[0].Hint == "" ||
+		skipped[1].Class != canary.ProtocolDrift {
+		t.Fatalf("skipped = %+v", skipped)
+	}
+	if names, skipped, explicit, err := gatewayTargets(srv.URL+"/v1", "tok", "claude"); err != nil || !explicit || names[0] != "claude" || skipped != nil {
+		t.Fatalf("claude (DOM-only, reachable through a gateway) = %v %v %v %v", names, skipped, explicit, err)
+	}
+	// A provider the gateway skipped is a failing result, not "not served".
+	if names, skipped, explicit, err := gatewayTargets(srv.URL+"/v1", "tok", "kimi"); err != nil || !explicit || len(names) != 0 || len(skipped) != 1 {
+		t.Fatalf("skipped kimi = %v %v %v %v", names, skipped, explicit, err)
+	}
+	if _, _, _, err := gatewayTargets(srv.URL+"/v1", "tok", "grok"); err == nil || !strings.Contains(err.Error(), "does not serve") {
+		t.Fatalf("unserved provider err = %v", err)
+	}
+	if _, _, _, err := gatewayTargets(srv.URL+"/v1", "", "all"); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("missing token err = %v", err)
+	}
+}
+
+func TestWithSkippedFailsTheRound(t *testing.T) {
+	probed := []canary.Result{{Provider: "deepseek", Class: canary.OK}, {Provider: "qwen", Class: canary.OK}}
+	got := withSkipped(probed, []canary.Result{{Provider: "kimi", Class: canary.SessionExpired}})
+	if len(got) != 3 || got[1].Provider != "kimi" || got[1].At.IsZero() {
+		t.Fatalf("merged = %+v", got)
+	}
+	if canaryExitCode(got, false) == 0 {
+		t.Fatal("a gateway-skipped provider must fail the round")
+	}
+	if len(probed) != 2 {
+		t.Fatal("withSkipped must not mutate its input")
+	}
+}
+
+func TestParseCanaryGatewayFlags(t *testing.T) {
+	o, err := parseCanaryArgs([]string{"--gateway", "http://127.0.0.1:8000/v1", "kimi", "--token", "t"})
+	if err != nil || o.Gateway != "http://127.0.0.1:8000/v1" || o.Token != "t" || o.Target != "kimi" {
+		t.Fatalf("parse = %+v, %v", o, err)
 	}
 }

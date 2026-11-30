@@ -26,6 +26,16 @@ git hooks — plus upstream session forking.
   `chimera_canary_last_success_timestamp`, `chimera_canary_latency_seconds`
   and `chimera_canary_runs_total` on `--metrics-addr` (default
   `127.0.0.1:9469`). See docs/OBSERVABILITY.md.
+- **`chimera canary --gateway <base-url> [--token t]`**: probe through a
+  running gateway instead of in-process — no session is opened by the canary,
+  so it no longer strands the gateway's rotated refresh tokens (kimi, glm,
+  qwen) and can be scheduled beside it or from a remote machine. Covers
+  DOM-only providers too. Classes come from the gateway's `error.code`;
+  probes are sequential and the gateway's own limiter 429s are retried.
+- **`GET /v1/health/providers` `skipped`**: providers the `PROVIDER=all` pool
+  dropped at startup, with their canary class and detail. Previously they
+  just vanished from `/v1/models`; `chimera canary --gateway all` now reports
+  each as a failure.
 - **`internal/canary.Classify`**: the shared error → class mapping, built from
   the real failure strings (DeepSeek `40003 INVALID_TOKEN`, Kimi refresh
   `HTTP 401`, GLM guest-session `429 status 10061`, grok `Model is not found`,
@@ -123,6 +133,13 @@ git hooks — plus upstream session forking.
 
 ### Fixed
 
+- **Kimi:** answers no longer leak `<REF>memory✦sandbox:///…</REF>` reference
+  spans (emitted when account memory is on) — same class as ChatGPT's
+  `<MemoryCite/>`. A literal `<REF>` without a URI is left alone.
+- `.env.example` binds `API_HOST=127.0.0.1` (matching `chimera init`) instead of
+  `0.0.0.0` next to the public sample token; Docker images are unaffected.
+- `TestMonitorStartReadStop` waits 10 s (was 3 s) for the process to exit —
+  it flaked under `-race` on a loaded CI runner.
 - **Grok:** free accounts failed every turn with `403 Model is not found` —
   grok.com now gates the `auto`, `expert` and `heavy` modes behind SuperGrok
   tiers. The transport asks `/rest/modes` at startup and falls back to the

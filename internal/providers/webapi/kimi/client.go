@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -419,11 +420,25 @@ func (c *Client) consumeFrames(r io.Reader) (*TurnResult, error) {
 		}
 	}
 	return &TurnResult{
-		Content:   text.String(),
+		Content:   stripRefMarkup(text.String()),
 		Reasoning: think.String(),
 		ChatID:    chatID,
 		ParentID:  parentID,
 	}, nil
+}
+
+// refRe matches the reference spans kimi.ai's renderer consumes, e.g.
+// <REF>memory✦sandbox:///codeword.md#text=…</REF> emitted when the account's
+// memory is on (measured 2026-12-01; same class as ChatGPT's <MemoryCite/>).
+// Only spans whose body carries a URI ("://") are removed, so a literal
+// "<REF>" in an answer about XML survives.
+var refRe = regexp.MustCompile(`(?s)<REF\b[^>]*>[^<]*://[^<]*</REF>`)
+
+func stripRefMarkup(s string) string {
+	if !strings.Contains(s, "<REF") {
+		return s
+	}
+	return strings.TrimSpace(refRe.ReplaceAllString(s, ""))
 }
 
 // appendOrSet applies one frame to an accumulator: op "append" extends, any

@@ -67,6 +67,7 @@ func initPooledProviders(cfg *config.Config) (*pooledSet, error) {
 				class := canary.Classify(err)
 				log_.Warnf("pooled webapi: skipping %s (%s: %v) — %s", name, class, err, canary.Hint(class, name))
 				telemetry.RecordLoginCheck(name, false, err.Error())
+				telemetry.RecordSkipped(name, string(class), err.Error())
 				continue
 			}
 
