@@ -180,3 +180,17 @@ func TestProviderEndToEnd(t *testing.T) {
 		t.Fatalf("NewChat did not clear kimi conversations: len=%d", p.convs.Len())
 	}
 }
+
+func TestStripRefMarkup(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"<REF>memory✦sandbox:///codeword.md#text=The codeword is now KIWI.</REF>OK", "OK"},
+		{"Noted.<REF>memory✦sandbox:///a.md#text=x</REF> Next.", "Noted. Next."},
+		{"plain answer", "plain answer"},
+		{"In DocBook, <REF>id</REF> is an element.", "In DocBook, <REF>id</REF> is an element."},
+	}
+	for _, c := range cases {
+		if got := stripRefMarkup(c.in); got != c.want {
+			t.Errorf("stripRefMarkup(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
