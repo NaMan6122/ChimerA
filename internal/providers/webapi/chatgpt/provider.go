@@ -123,6 +123,15 @@ func (p *Provider) SendMessage(text string, threadID string) (*models.ProviderRe
 	}, nil
 }
 
+// Fork makes dstThread a branch of srcThread (providers.Forker): same
+// conversation_id, same parent_message_id. ChatGPT stores conversations as a
+// message tree, so the next turn on either thread becomes a sibling under that
+// parent — the web UI's own "edit message" shape. There is no self-heal path on
+// this transport, so a rejected branch surfaces as the turn's error.
+func (p *Provider) Fork(srcThread, dstThread string) error {
+	return p.convs.Fork(srcThread, dstThread, nil)
+}
+
 func shortID(id string) string {
 	if len(id) > 8 {
 		return id[:8]
@@ -158,4 +167,7 @@ func (p *Provider) SessionExpiry() (time.Time, bool) {
 	return p.sess.ExpiresAt()
 }
 
-var _ providers.Provider = (*Provider)(nil)
+var (
+	_ providers.Provider = (*Provider)(nil)
+	_ providers.Forker   = (*Provider)(nil)
+)

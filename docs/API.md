@@ -201,6 +201,68 @@ or a JSON body `{"model":"chimera-qwen"}`; defaults to the active provider.
 {"status":"ok","provider":"qwen","model":"chimera-qwen","elapsed_ms":412}
 ```
 
+> `/v1/refresh` clears **every** thread of that provider — including sessions
+> other clients are using and their forks. Do not call it around a fork.
+
+### `POST /v1/sessions/fork`
+
+Branches an existing `X-Session-Id` conversation **upstream**: the new session
+points at the SAME vendor conversation and the SAME parent message as the
+source, so its next turn continues from the full shared context without
+re-sending any of it. The source session is untouched; the two diverge from
+the fork point as sibling branches of the vendor's message tree (the shape the
+vendor UI's own "edit message" produces). Use it to try two approaches from one
+50k-token investigation, or to seed parallel sub-agents from one context.
+
+```bash
+curl -X POST http://localhost:8000/v1/sessions/fork \
+  -H "Content-Type: application/json" -H "Authorization: Bearer chimera" \
+  -d '{"from":"spin-1793","to":"spin-1793-b","model":"chimera-deepseek"}'
+```
+```json
+{"object":"session.fork","session_id":"spin-1793-b","from":"spin-1793","provider":"deepseek","model":"chimera-deepseek"}
+```
+
+- `from` (required): a session that has completed at least one turn on this
+  gateway process. `to` (optional): the branch's id; omitted → a minted
+  `fork-<hex>`. `model`: which provider the session lives on (same routing as
+  chat; defaults to the default provider).
+- Continue the branch like any session: `X-Session-Id: <session_id>`. Its
+  first turn should carry only the new message — the upstream conversation
+  already holds the system prompt and tool schemas.
+- Pure pointer copy: no vendor call, no provider lock. A fork taken while the
+  source has a turn in flight branches from the source's last **completed**
+  turn.
+- Tenant-scoped: session ids are namespaced per API tenant, so a tenant can
+  fork (or continue) only its own sessions; another tenant's id answers 404.
+- A branch's **first** turn never self-heals onto a fresh conversation (that
+  would silently drop the inherited context); it fails with `provider_error`
+  instead, and the branch stays retryable. Later turns self-heal as usual.
+
+| Status | `error.type` | When |
+|---|---|---|
+| 200 | — | branched |
+| 400 | `invalid_request` | missing/invalid `from`, invalid `to`, `to` == `from` |
+| 404 | `session_not_found` | `from` unknown to this tenant (never used, evicted, refreshed, gateway restarted) |
+| 409 | `session_exists` | `to` already has an upstream conversation |
+| 501 | `fork_unsupported` | the provider cannot branch (see below) |
+
+| Provider (browserless) | Fork | Continuation it copies |
+|---|---|---|
+| chatgpt | ✅ | `conversation_id` + `parent_message_id` |
+| deepseek | ✅ | chat session + `parent_message_id` |
+| kimi | ✅ | `chat_id` + `parent_id` |
+| gemini | ✅ | `(cid, rid, rcid)` triple — names the exact response candidate |
+| qwen | ✅ | `chat_id` + `parent_id` (completions captcha-blocked upstream) |
+| glm | 501 | `conversation_id` only — linear, nothing to branch at |
+| grok | 501 | model side is stateless (client-side transcript folding) |
+| DOM transports | 501 | the browser tab is the conversation |
+
+**Concurrency.** Forks of one conversation share it upstream, so their turns
+must never race for one parent (README known issue #1: DeepSeek `biz_code 26`).
+They don't: every turn takes the per-provider mutex, so siblings are created
+one after another.
+
 ### `GET /v1/usage`
 
 Per-tenant usage over an inclusive window (`from`/`to` RFC3339; default: the
@@ -236,6 +298,8 @@ selector-fallback radar. Grafana dashboard and alert rules ship in `docker/`.
   A stateless client that re-sends growing history is recognised by its
   conversation opening and only the new delta is sent upstream — turn 2 of a
   48k-char transcript carries ~400 chars, not the whole history.
+  Session ids are scoped to the caller's tenant (`API_TOKENS`): two tenants
+  sending the same id get two independent upstream conversations.
 - `Content-Type: application/json` required.
 
 ---
@@ -248,9 +312,12 @@ selector-fallback radar. Grafana dashboard and alert rules ship in `docker/`.
 | 400 | `message_too_long` | DOM pre-flight guard (`MAX_PROMPT_CHARS`; browserless exempt) |
 | 400 | `streaming_unsupported` | `stream:true` on `/v1/responses` |
 | 401 | `unauthorized` | bad/missing Bearer |
+| 404 | `session_not_found` | `/v1/sessions/fork` source unknown to this tenant |
+| 409 | `session_exists` | `/v1/sessions/fork` destination already in use |
 | 429 | `rate_limit_exceeded` | global token bucket empty |
 | 429 | `quota_exceeded` | tenant's monthly `QUOTA_MONTHLY_REQUESTS` exhausted |
 | 500 | `provider_error` | provider failure mid-turn |
+| 501 | `fork_unsupported` | provider cannot branch a session |
 | 504 | `provider_busy` | provider lock held past the timeout budget |
 
 ---

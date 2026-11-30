@@ -30,7 +30,15 @@ type Provider struct {
 	sess   *webapi.Session
 	log    *logging.Logger
 
-	convs webapi.ConvStore[TurnMeta]
+	convs webapi.ConvStore[convState]
+}
+
+// convState is one thread's continuation triple plus the fork marker: a
+// Fork-created thread that has not completed a turn yet must not self-heal
+// onto a fresh thread (providers.Forker contract).
+type convState struct {
+	TurnMeta
+	branched bool
 }
 
 // New returns an uninitialized web transport; call Init before serving.
@@ -81,9 +89,14 @@ func (p *Provider) Init(_ *rod.Page, cfg *config.Config) error {
 func (p *Provider) SendMessage(text string, threadID string) (*models.ProviderResponse, error) {
 	start := time.Now()
 
-	meta, ok := p.convs.Get(threadID)
+	st, ok := p.convs.Get(threadID)
+	meta := st.TurnMeta
 
 	res, err := p.client.Send(text, meta)
+	if err != nil && st.branched {
+		// A fresh thread would silently drop the context the fork inherited.
+		return nil, fmt.Errorf("gemini: first turn on a forked session failed (not retrying on a fresh thread, which would drop the inherited context): %w", err)
+	}
 	if err != nil && ok && !errors.Is(err, webapi.ErrWAF) && !errors.Is(err, webapi.ErrSessionExpired) {
 		// Continuation-specific failures (stale triple) self-heal the same way
 		// DeepSeek's stale parent id does: fresh conversation, replay nothing.
@@ -95,12 +108,12 @@ func (p *Provider) SendMessage(text string, threadID string) (*models.ProviderRe
 		return nil, err
 	}
 
-	p.convs.Set(threadID, TurnMeta{
+	p.convs.Set(threadID, convState{TurnMeta: TurnMeta{
 		ConversationID: res.ConversationID,
 		ResponseID:     res.ResponseID,
 		CandidateID:    res.CandidateID,
 		TurnIndex:      meta.TurnIndex + 1,
-	})
+	}})
 
 	p.log.Infof("turn done conv=%s turn=%d prompt_chars=%d out_chars=%d ttft=– total_ms=%d",
 		shortID(res.ConversationID), meta.TurnIndex, len(text), len(res.Content), res.Duration.Milliseconds())
@@ -110,6 +123,19 @@ func (p *Provider) SendMessage(text string, threadID string) (*models.ProviderRe
 		ThreadID:  threadID,
 		ElapsedMs: time.Since(start).Milliseconds(),
 	}, nil
+}
+
+// Fork makes dstThread a branch of srcThread (providers.Forker). Gemini's
+// continuation is a pointer, not a linear id: the (cid, rid, rcid) triple
+// names the exact response candidate the next turn continues from — the web
+// app's own "edit prompt" / draft switching rides on it. Copying the triple
+// therefore hangs the fork's next turn off the same response as the source's.
+// Sibling turns are serialized by the gateway's per-provider mutex.
+func (p *Provider) Fork(srcThread, dstThread string) error {
+	return p.convs.Fork(srcThread, dstThread, func(c convState) convState {
+		c.branched = true
+		return c
+	})
 }
 
 func shortID(id string) string {
@@ -150,4 +176,7 @@ func (p *Provider) SessionExpiry() (time.Time, bool) {
 	return time.Time{}, false
 }
 
-var _ providers.Provider = (*Provider)(nil)
+var (
+	_ providers.Provider = (*Provider)(nil)
+	_ providers.Forker   = (*Provider)(nil)
+)

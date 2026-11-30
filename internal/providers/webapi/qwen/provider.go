@@ -182,6 +182,17 @@ func (p *Provider) SendMessage(text string, threadID string) (*models.ProviderRe
 	}, nil
 }
 
+// Fork makes dstThread a branch of srcThread (providers.Forker): same chat_id,
+// same parent_id. Qwen's chat is an explicit tree (each message carries
+// parentId/childrenIds), so the next turn on either thread becomes a sibling
+// under that parent. This transport never self-heals onto a fresh chat (only a
+// token refresh retry of the same turn), so no first-turn guard is needed.
+// Note: completions are currently captcha-blocked upstream (README known
+// issue #4); the fork itself is a pointer copy and costs nothing.
+func (p *Provider) Fork(srcThread, dstThread string) error {
+	return p.convs.Fork(srcThread, dstThread, nil)
+}
+
 func usageInt(u map[string]any, key string) int {
 	if v, ok := u[key].(float64); ok {
 		return int(v)
@@ -236,4 +247,7 @@ func (p *Provider) SessionExpiry() (time.Time, bool) {
 	return p.sess.ExpiresAt()
 }
 
-var _ providers.Provider = (*Provider)(nil)
+var (
+	_ providers.Provider = (*Provider)(nil)
+	_ providers.Forker   = (*Provider)(nil)
+)

@@ -292,6 +292,63 @@ func (c *Client) CheckModel() error {
     -model %s`, c.BaseURL, c.Model, strings.Join(ids, ", "), ids[0])
 }
 
+// Fork makes this client's Session a branch of the gateway session from
+// (POST /v1/sessions/fork): the new session points at the same upstream
+// conversation and parent message, so the next turn continues from the full
+// shared context without re-sending any of it, while from is left untouched.
+//
+// On success Turns is set to 1: the inherited conversation already carries the
+// system prompt and tool schemas, so the first turn sends only the new task.
+// Do NOT call Refresh around a fork — /v1/refresh clears every thread of the
+// provider, the source included.
+func (c *Client) Fork(from string) error {
+	body, err := json.Marshal(map[string]string{"from": from, "to": c.Session, "model": c.Model})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest(http.MethodPost, c.root()+"/v1/sessions/fork", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return fmt.Errorf("cannot reach the Chimera gateway at %s to fork: %v", c.BaseURL, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var out struct {
+		SessionID string `json:"session_id"`
+		Error     *struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	if resp.StatusCode != http.StatusOK {
+		msg := strings.TrimSpace(string(raw))
+		if out.Error != nil {
+			msg = out.Error.Message
+		}
+		switch resp.StatusCode {
+		case http.StatusNotFound:
+			return fmt.Errorf(`cannot fork %q: the gateway holds no upstream conversation for it
+  a session lives only in the gateway process that served it (a restart, an
+  eviction or a /v1/refresh — e.g. a plain chimera-spin run on the same
+  gateway — drops it). %s`, from, msg)
+		case http.StatusNotImplemented:
+			return fmt.Errorf("cannot fork on %s: %s", c.Model, msg)
+		}
+		return fmt.Errorf("fork failed (gateway %d): %s", resp.StatusCode, msg)
+	}
+	if out.SessionID != "" {
+		c.Session = out.SessionID
+	}
+	c.Turns = 1
+	return nil
+}
+
 // Refresh resets the provider conversation so a new task never inherits the
 // previous run's transcript.
 func (c *Client) Refresh() {

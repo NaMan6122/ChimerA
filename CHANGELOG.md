@@ -7,6 +7,33 @@ see [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md).
 
 ## [Unreleased]
 
+### Added — sessions
+
+- **Upstream session forking (`POST /v1/sessions/fork`)**: branch a live
+  `X-Session-Id` conversation into a new session that points at the SAME
+  vendor conversation and parent message — full context, zero re-send cost;
+  the source is untouched. `{"from","to"?,"model"}` → `{"session_id"}`; 404
+  `session_not_found`, 409 `session_exists`, 501 `fork_unsupported`.
+  Implemented through the optional `providers.Forker` interface on the
+  chatgpt, deepseek, kimi, gemini and qwen browserless transports (GLM
+  refuses: linear `conversation_id` only; Grok and DOM transports have no
+  branch point). Fork is an atomic pointer copy (`webapi.ConvStore.Fork`);
+  sibling turns stay serialized by the per-provider mutex, and a fork's
+  first turn fails loudly instead of self-healing onto a fresh conversation
+  that would drop the inherited context.
+- **`chimera-spin -fork-from <session>`** starts a run as a branch of a live
+  session (follows the source's compaction generation, inherits its ledger
+  estimate, never calls `/v1/refresh`); **`/fork [id]`** in `chimera-chat`
+  branches mid-conversation; MCP gains a **`fork`** tool.
+
+### Security
+
+- **`X-Session-Id` is now tenant-scoped.** Provider conversation tables were
+  keyed by the raw header, so with `API_TOKENS` one tenant could continue
+  another tenant's upstream conversation by reusing its session id. Ids are
+  now namespaced per tenant before they reach a provider; single-tenant
+  deployments see no difference.
+
 ## [v0.5.0](https://github.com/NaMan6122/ChimerA/releases/tag/v0.5.0) — 2026-11-14
 
 One gateway, every subscription — browserless. `PROVIDER=all` now serves every

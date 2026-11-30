@@ -25,7 +25,7 @@ var version = "dev"
 func main() {
 	var (
 		baseURL, token, model, session, root, jsonOut, task, preset string
-		sessionsDir, tags, fromSession                              string
+		sessionsDir, tags, fromSession, forkFrom                    string
 		contextChars                                                int
 		models                                                      string
 		maxRounds                                                   int
@@ -47,6 +47,7 @@ func main() {
 	flag.StringVar(&jsonOut, "json", "", "write a run report as JSON")
 	flag.StringVar(&task, "task", "", "task for the agent (or pass it as the last argument)")
 	flag.StringVar(&fromSession, "from-session", "", "seed this task with a context digest of a preserved session (fresh upstream conversation; see: chimera sessions rehydrate)")
+	flag.StringVar(&forkFrom, "fork-from", "", "start this run as a BRANCH of a live gateway session: same upstream conversation and parent, full context, nothing re-sent (chatgpt, deepseek, kimi, gemini, qwen)")
 	flag.IntVar(&contextChars, "context-chars", sessions.DefaultRehydrateBudget, "budget for the -from-session context block")
 	flag.StringVar(&preset, "preset", "", "named task scaffold: "+strings.Join(presetNames(), ", ")+", or help; mutually exclusive with -task")
 	flag.StringVar(&sessionsDir, "sessions-dir", spin.DefaultSessionsDir(), "where session transcripts are saved")
@@ -83,6 +84,21 @@ func main() {
 	}
 	if session == "" {
 		session = fmt.Sprintf("spin-%d", time.Now().UnixNano())
+	}
+	if forkFrom != "" {
+		// A fork continues ONE upstream conversation on ONE provider; a digest
+		// seed or a per-model batch would contradict that.
+		switch {
+		case fromSession != "":
+			fmt.Fprintln(os.Stderr, "chimera-spin: -fork-from and -from-session are mutually exclusive (branch the live conversation, or seed a fresh one from a digest)")
+			usageExit()
+		case strings.TrimSpace(models) != "":
+			fmt.Fprintln(os.Stderr, "chimera-spin: -fork-from cannot be combined with -models (a session lives on one provider)")
+			usageExit()
+		case forkFrom == session:
+			fmt.Fprintln(os.Stderr, "chimera-spin: -session must differ from -fork-from (the branch needs its own id)")
+			usageExit()
+		}
 	}
 
 	// Compare mode: -models runs the resolved task once per model, sequentially,
@@ -126,7 +142,24 @@ func main() {
 		fmt.Fprintln(os.Stderr, "spin:", err)
 		os.Exit(1)
 	}
-	client.Refresh()
+	// A fork must NOT refresh: /v1/refresh clears every thread of the provider,
+	// including the session being branched.
+	inherited := 0
+	if forkFrom != "" {
+		// A session that compacted lives upstream as "<id>-cN"; its ledger
+		// names the generation in effect and how much context it holds.
+		src := forkFrom
+		if upstream, chars, ok := spin.UpstreamState(sessionsDir, forkFrom); ok {
+			src, inherited = upstream, chars
+		}
+		if err := client.Fork(src); err != nil {
+			fmt.Fprintln(os.Stderr, "spin:", err)
+			os.Exit(1)
+		}
+		fmt.Fprintf(os.Stderr, "[spin] forked %s -> %s (~%d chars of upstream context inherited, nothing re-sent)\n", src, session, inherited)
+	} else {
+		client.Refresh()
+	}
 
 	// Rehydration: seed this fresh conversation with a digest of a preserved
 	// session. The provider is never asked to remember anything — the harness
@@ -149,6 +182,9 @@ func main() {
 			r.Start(session, model, baseURL, absRoot, splitTags(tags))
 			rec = r
 			defer rec.Close()
+			if forkFrom != "" {
+				rec.Note("note", "forked from session "+forkFrom+" — this run continues its upstream conversation")
+			}
 			fmt.Fprintf(os.Stderr, "[spin] transcript %s\n", r.Path())
 		} else {
 			fmt.Fprintf(os.Stderr, "[spin] transcript disabled: %v\n", rerr)
@@ -159,6 +195,9 @@ func main() {
 	if !noSave {
 		ledger = spin.NewLedger(sessionsDir, session)
 		defer ledger.Close()
+		if forkFrom != "" {
+			ledger.Inherit(forkFrom, inherited)
+		}
 	}
 	tools := &spin.Executor{Root: absRoot, CommandTimeout: cmdTimeout, Safe: safe}
 	defer tools.Shutdown()
@@ -246,6 +285,7 @@ examples:
   chimera-spin -model chimera-deepseek -base-url http://localhost:8010/v1 "..."
   chimera-spin -root ~/code/project "summarise internal/api/server.go"
   chimera-spin -preset flashcards -root ~/papers "focus on the proofs"
+  chimera-spin -fork-from spin-1793 "now try the other approach"
 
 flags:`)
 	flag.PrintDefaults()

@@ -69,7 +69,7 @@ cd /tmp && chimera-spin -root ~/Documents/Projects/ChimerA "..."
 
 Flags: `-base-url` (default `http://localhost:8000/v1`), `-token` (or
 `CHIMERA_API_KEY`), `-model`, `-session`, `-root` (workspace confinement),
-`-max-rounds`, `-timeout`, `-json`.
+`-max-rounds`, `-timeout`, `-json`, `-fork-from` (see below).
 
 A run prints the answer on stdout and a report on stderr:
 
@@ -189,6 +189,7 @@ starts it again.
 | `/backends` | probe `localhost:8000-8011` and list every gateway with its provider and model |
 | `/use <provider>` | switch backend, e.g. `/use deepseek` — also `/use 8010` or `/use http://host:8011/v1` |
 | `/new` | new conversation on the current backend |
+| `/fork [id]` | branch the current conversation into a new session (same upstream context, nothing re-sent) and switch to it |
 | `/status` | backend, model, session, turn count, workspace |
 | `/transcript` | path of this session's transcript on disk |
 | `/help` | the list above |
@@ -303,6 +304,40 @@ opening (system + first user message) and land in one transcript. `SESSIONS_DIR`
 (default as above; empty disables) moves or stops it, and failed turns are
 kept as error notes. UI side-requests such as title generation have a
 different opening, so they appear as their own small transcripts.
+
+### Forking a live session — resumption by branching
+
+`-from-session` composes a digest into a FRESH conversation. `-fork-from`
+is the opposite trade: the run becomes a **branch of a live upstream
+conversation** (`POST /v1/sessions/fork`). The new session points at the same
+vendor conversation and parent message, so the model sees the source's full
+context — tool results, reads, reasoning — and the harness re-sends none of it:
+
+```bash
+chimera-spin -model chimera-deepseek -session base "map how sessions flow through internal/api"
+chimera-spin -model chimera-deepseek -fork-from base "now propose fix A"
+chimera-spin -model chimera-deepseek -fork-from base "now propose fix B"   # same context, independent branch
+```
+
+- The first turn carries only the new task (no system prompt, no schemas):
+  the inherited conversation already has them. This assumes the source was a
+  `chimera-spin`/`chimera-chat` session; a plain chat session has no tool
+  bridge to inherit.
+- If the source compacted, its ledger names the live generation
+  (`<id>-cN`); the fork branches that one, and the new ledger inherits the
+  source's estimated window so compaction still triggers on time.
+- A fork run never calls `/v1/refresh` (that would clear the source). A
+  plain run still does at startup, and refresh clears **every** session of
+  that provider — start forks after, not alongside, a plain run on the same
+  gateway.
+- Upstream sessions live in the gateway process: a restart, an eviction (512
+  threads per provider) or a refresh makes the source unforkable (404).
+- Supported on chatgpt, deepseek, kimi, gemini and qwen; glm and grok answer
+  `fork_unsupported` (see docs/API.md). `-fork-from` excludes `-from-session`
+  and `-models`.
+
+In `chimera-chat`, `/fork [id]` does the same mid-conversation and switches
+the TUI onto the branch; the original stays live upstream.
 
 ## One harness, any backend
 

@@ -36,6 +36,7 @@ var slashCommands = []palItem{
 	{label: "/use", desc: "switch backend (chatgpt, deepseek, qwen…)", cmd: "/use"},
 	{label: "/backends", desc: "list live gateways", cmd: "/backends"},
 	{label: "/new", desc: "new conversation on this backend", cmd: "/new"},
+	{label: "/fork", desc: "branch this conversation (shared context)", cmd: "/fork"},
 	{label: "/sessions", desc: "view a past session (display only)", cmd: "/sessions"},
 	{label: "/status", desc: "backend · model · session", cmd: "/status"},
 	{label: "/help", desc: "all commands and keys", cmd: "/help"},

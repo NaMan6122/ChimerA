@@ -3,9 +3,11 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -252,6 +254,7 @@ func (s *Server) setupRoutes() {
 		r.Get("/refresh", s.handleRefresh)
 		r.Post("/new_chat", s.handleRefresh)
 		r.Get("/new_chat", s.handleRefresh)
+		r.Post("/sessions/fork", s.handleSessionFork)
 	})
 
 	// Prometheus exposition (unauthenticated like /health; front with a
@@ -760,7 +763,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		// Save session URL after successful response (handled below)
-		threadID = sessionID // use sessionID as threadID for provider
+		threadID = sessionThread(s.tenantOf(r), sessionID) // tenant-scoped provider thread
 	}
 
 	// A stateless client re-sends the whole history every turn. When the upstream
@@ -911,7 +914,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 				prompt = pruned
 			}
 		}
-		threadID = sessionID
+		threadID = sessionThread(s.tenantOf(r), sessionID)
 	}
 
 	maxChars := s.cfg.MaxPromptChars
@@ -1490,6 +1493,134 @@ func buildPrunedPrompt(messages []models.ChatMessage, toolDefs []models.Tool, pr
 	// (40k+ chars of schemas in a harness spin) duplicates the largest part of the
 	// prompt and is what kept "pruned" turns at ~45k characters.
 	return buildPrompt(pruned, nil, provider)
+}
+
+// sessionThread scopes a client session id to its tenant before it becomes the
+// provider's thread key. Provider conversation tables are shared by every
+// caller of the gateway, so an unscoped X-Session-Id let one tenant continue
+// (or fork) another tenant's upstream conversation just by guessing its id.
+// Tenant names cannot contain "=" (auth.New splits API_TOKENS entries on the
+// first "="), so "<tenant>=<session>" is unambiguous for every session id, and
+// it never collides with conversationKey's "<tenant>|<provider>|<hash>" keys,
+// which contain no "=".
+func sessionThread(tenant, sessionID string) string {
+	if tenant == "" {
+		tenant = auth.DefaultTenant
+	}
+	return tenant + "=" + sessionID
+}
+
+// maxSessionIDLen bounds a client-chosen session id on the fork endpoint.
+const maxSessionIDLen = 256
+
+// validSessionID rejects ids that are empty, oversized or carry control
+// characters (they end up in logs and, for chimera-spin, in file names).
+func validSessionID(id string) bool {
+	if id == "" || len(id) > maxSessionIDLen {
+		return false
+	}
+	for _, r := range id {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// newForkID mints a session id for a fork whose caller did not name one.
+func newForkID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("fork-%d", time.Now().UnixNano())
+	}
+	return "fork-" + hex.EncodeToString(b[:])
+}
+
+// forkRequest is the body of POST /v1/sessions/fork.
+type forkRequest struct {
+	From  string `json:"from"`
+	To    string `json:"to"`
+	Model string `json:"model"`
+}
+
+// handleSessionFork branches an existing X-Session-Id conversation into a new
+// session that points at the SAME upstream conversation and parent message
+// (providers.Forker). The fork is a pointer copy: nothing is sent upstream
+// until the new session's first turn, which then continues from the shared
+// context at zero re-send cost.
+//
+// Both ids are scoped to the caller's tenant, so a tenant can only fork its
+// own sessions: another tenant's id resolves to a key that does not exist and
+// answers 404, indistinguishable from a session that never existed.
+//
+// The provider mutex is deliberately NOT taken: the copy is atomic in the
+// provider's conversation table, so a fork issued while the source has a turn
+// in flight branches from the source's last completed turn instead of waiting
+// out the turn. Turns on the fork and the source are still serialized by that
+// same mutex in doProviderTurn, so siblings never race for one parent.
+func (s *Server) handleSessionFork(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	var req forkRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", fmt.Sprintf("invalid request: %v", err))
+		return
+	}
+	req.From, req.To = strings.TrimSpace(req.From), strings.TrimSpace(req.To)
+	if req.From == "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", `"from" (the session id to fork) is required`)
+		return
+	}
+	if !validSessionID(req.From) {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", `"from" is not a valid session id`)
+		return
+	}
+	if req.To == "" {
+		req.To = newForkID()
+	} else if !validSessionID(req.To) {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", fmt.Sprintf(`"to" must be 1-%d printable characters`, maxSessionIDLen))
+		return
+	}
+	if req.To == req.From {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", `"to" must differ from "from"`)
+		return
+	}
+
+	provider, _, providerName := s.providerForModel(req.Model)
+	if provider == nil {
+		writeJSONError(w, http.StatusBadRequest, "model_not_found", "no provider available for model "+req.Model)
+		return
+	}
+
+	tenant := s.tenantOf(r)
+	err := providers.Fork(provider, sessionThread(tenant, req.From), sessionThread(tenant, req.To))
+	switch {
+	case err == nil:
+	case errors.Is(err, providers.ErrForkUnsupported):
+		writeJSONError(w, http.StatusNotImplemented, "fork_unsupported",
+			fmt.Sprintf("provider %s cannot fork sessions: %v", providerName, err))
+		return
+	case errors.Is(err, providers.ErrForkUnknownSession):
+		writeJSONError(w, http.StatusNotFound, "session_not_found",
+			fmt.Sprintf("no upstream conversation for session %q on %s (never used, evicted, or cleared by /v1/refresh)", req.From, providerName))
+		return
+	case errors.Is(err, providers.ErrForkSessionExists):
+		writeJSONError(w, http.StatusConflict, "session_exists",
+			fmt.Sprintf("session %q already has an upstream conversation on %s; pick another \"to\"", req.To, providerName))
+		return
+	default:
+		writeJSONError(w, http.StatusInternalServerError, "provider_error", fmt.Sprintf("fork failed: %v", err))
+		return
+	}
+
+	log_.Infof("Forked session %q -> %q on %s (tenant %q)", req.From, req.To, providerName, tenant)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"object":     "session.fork",
+		"session_id": req.To,
+		"from":       req.From,
+		"provider":   providerName,
+		"model":      provider.ModelID(),
+	})
 }
 
 // handleRefresh refreshes the provider tab (navigates to new chat).

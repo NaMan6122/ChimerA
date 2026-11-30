@@ -61,6 +61,41 @@ Reasoning/thinking streams (DeepSeek THINK blocks, Kimi `block.think`, GLM
 `think` parts) are parsed and counted, then discarded at the provider boundary
 — vendors do not replay them, so they never enter any working copy.
 
+### Session forking (`providers.Forker`)
+
+Transports whose continuation is a **parent pointer** into a server-side
+message tree implement the optional `providers.Forker` (`Fork(src, dst)`),
+which backs `POST /v1/sessions/fork`: the destination thread copies the
+source's pointer via `webapi.ConvStore.Fork` (atomic, never mutates the
+source), so its next turn becomes a sibling under the same parent.
+
+| Provider | Fork | Why |
+|---|---|---|
+| ChatGPT | ✅ | `conversation_id` + `parent_message_id` address a node of the message tree |
+| DeepSeek | ✅ | chat session + `parent_message_id`; siblings are created sequentially (see below) |
+| Kimi | ✅ | `chat_id` + `parent_id` |
+| Gemini | ✅ | `(cid, rid, rcid)` names the exact response candidate to continue from |
+| Qwen | ✅ | `chat_id` + `parent_id` over an explicit `parentId`/`childrenIds` tree |
+| GLM | ❌ `ErrForkUnsupported` | continues by `conversation_id` only — a linear tail, no branch point; its self-heal also deletes replaced conversations, which would destroy a sibling's context |
+| Grok | ❌ (no `Forker`) | model side is stateless; context is folded client-side |
+
+Rules every `Forker` follows (see `internal/providers/fork.go`):
+
+- **Serialized siblings.** Forks share one upstream conversation, and two turns
+  racing for one parent is exactly what poisons DeepSeek (`biz_code 26`,
+  README known issue #1). Every caller (HTTP, MCP) holds the per-provider
+  mutex around `SendMessage`, so sibling turns are sequential — the shape the
+  vendor UI's own "edit message" produces. `Fork` itself takes no lock.
+- **No silent context loss.** A fork's first turn never self-heals onto a
+  fresh conversation; it fails loudly and stays retryable. After one completed
+  turn the normal self-heal applies.
+- **Never delete a shared conversation.** Hygiene deletes (GLM) are only safe
+  on transports that cannot fork.
+
+A new parent-pointer transport implements `Fork` in `provider.go` with
+`p.convs.Fork(src, dst, markBranched)` and skips its self-heal while the
+thread is still `branched`.
+
 ---
 
 ## DOM transports

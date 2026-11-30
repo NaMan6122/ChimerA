@@ -1,4 +1,4 @@
-// tools.go — the MCP tool surface: chat, refresh, providers.
+// tools.go — the MCP tool surface: chat, refresh, fork, providers.
 //
 // Every tool resolves providers and takes locks exactly the way
 // internal/api does (providerForModel + acquireProviderLock semantics), feeds
@@ -8,6 +8,7 @@ package mcp
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -102,6 +103,30 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
+			"name": "fork",
+			"description": "Branch an existing chat session: the new session_id points at the SAME upstream conversation and parent message, " +
+				"so its next chat turn continues from the full shared context without re-sending it, while the source session is left untouched. " +
+				"Supported by chatgpt, deepseek, kimi, gemini and qwen browserless transports; others report fork unsupported.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"from": map[string]any{
+						"type":        "string",
+						"description": "The session_id to branch (it must have completed at least one chat turn).",
+					},
+					"to": map[string]any{
+						"type":        "string",
+						"description": "Session id for the branch; omit to have one minted.",
+					},
+					"provider": map[string]any{
+						"type":        "string",
+						"description": "Provider name or model id the source session lives on. Defaults to the configured provider.",
+					},
+				},
+				"required": []string{"from"},
+			},
+		},
+		{
 			"name":        "providers",
 			"description": "List registered Chimera providers with model ids, transport shape and cached login state. Never touches a browser.",
 			"inputSchema": map[string]any{
@@ -124,14 +149,59 @@ func (s *server) callTool(name string, args json.RawMessage) (string, bool, *RPC
 		return s.toolChat(args)
 	case "refresh":
 		return s.toolRefresh(args)
+	case "fork":
+		return s.toolFork(args)
 	case "providers":
 		return s.toolProviders(args)
 	default:
 		return "", false, &RPCError{
 			Code:    codeInvalidParams,
-			Message: fmt.Sprintf("unknown tool: %q (available: chat, refresh, providers)", name),
+			Message: fmt.Sprintf("unknown tool: %q (available: chat, refresh, fork, providers)", name),
 		}
 	}
+}
+
+// toolFork branches a session (providers.Fork), mirroring POST
+// /v1/sessions/fork. MCP session ids are not tenant-scoped (one stdio client
+// per process), so they are passed to the provider as-is, exactly like chat.
+// No provider lock is taken: the fork is an atomic in-memory pointer copy, and
+// the chat tool's lock still serializes every turn on the shared conversation.
+func (s *server) toolFork(args json.RawMessage) (string, bool, *RPCError) {
+	var a struct {
+		From     string `json:"from"`
+		To       string `json:"to"`
+		Provider string `json:"provider"`
+	}
+	if len(args) > 0 {
+		if err := json.Unmarshal(args, &a); err != nil {
+			return "", false, &RPCError{Code: codeInvalidParams, Message: "invalid params for fork: " + err.Error()}
+		}
+	}
+	a.From, a.To = strings.TrimSpace(a.From), strings.TrimSpace(a.To)
+	if a.From == "" {
+		return "", false, &RPCError{Code: codeInvalidParams, Message: `invalid params for fork: "from" is required`}
+	}
+	if a.To == "" {
+		a.To = fmt.Sprintf("mcp-fork-%d", time.Now().UnixNano())
+	}
+	p, _, name := s.providerFor(a.Provider)
+	if p == nil {
+		return fmt.Sprintf("no provider available for %q (registered: %s)", a.Provider, strings.Join(s.providerNames(), ", ")), true, nil
+	}
+	if err := providers.Fork(p, a.From, a.To); err != nil {
+		switch {
+		case errors.Is(err, providers.ErrForkUnsupported):
+			return fmt.Sprintf("fork unsupported on %s: %v", name, err), true, nil
+		case errors.Is(err, providers.ErrForkUnknownSession):
+			return fmt.Sprintf("session %q has no upstream conversation on %s (never used, or cleared by refresh)", a.From, name), true, nil
+		case errors.Is(err, providers.ErrForkSessionExists):
+			return fmt.Sprintf("session %q already exists on %s; pick another \"to\"", a.To, name), true, nil
+		}
+		return fmt.Sprintf("fork failed on %s: %v", name, err), true, nil
+	}
+	s.log.Infof("MCP fork %q -> %q on %s", a.From, a.To, name)
+	raw, _ := json.Marshal(map[string]string{"session_id": a.To, "from": a.From, "provider": name, "model": p.ModelID()})
+	return string(raw), false, nil
 }
 
 // chatArgs is the chat tool's input schema.
