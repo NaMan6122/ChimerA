@@ -27,7 +27,7 @@ Commands:
   verify   Open the browser so a one-time human check (captcha) can be cleared,
            then re-export the session with the cookie it mints
   all      Log in to every provider in sequence (recommended)
-  check    Verify every stored session against its provider
+  check    List every stored session (offline; for a live turn: chimera canary)
   import   Validate and install an exported session file
   status   Show the stored session's validity and expiry
 
@@ -743,9 +743,9 @@ func cookieMatches(spec authSpec, name string) bool {
 	return rest == "" || strings.HasPrefix(rest, ".")
 }
 
-// authCheckAll verifies every stored session without opening a browser, using the
-// same credential probe the assessment script uses: the STORED BEARER (or cookie
-// jar) is what decides liveness, not a 200 from an unauthenticated endpoint.
+// authCheckAll lists every stored session without opening a browser or touching
+// the network: presence, cookie count and file age. Liveness is `chimera
+// canary`'s job — only a real turn proves a session works.
 func authCheckAll(cfg *config.Config) {
 	providers := authProviderNames()
 	fmt.Printf("Checking %d stored sessions (no browser).\n\n", len(providers))
@@ -770,10 +770,11 @@ func authCheckAll(cfg *config.Config) {
 	if bad > 0 {
 		fmt.Printf("\n%d provider(s) have no stored session. Run: chimera auth all\n", bad)
 	}
-	// The live probe is delegated to scripts/provider_assessment.py, which tests
-	// the credential end to end; duplicating it here would give two answers.
-	fmt.Println("\nFor a live credential check, run:")
-	fmt.Println("  python3 scripts/provider_assessment.py")
+	// The live probe is `chimera canary`, which sends a real turn through each
+	// transport and classifies the outcome; duplicating it here would give two
+	// answers. (scripts/provider_assessment.py now just forwards to it.)
+	fmt.Println("\nFor a live check (one real turn per provider, classified), run:")
+	fmt.Println("  chimera canary")
 }
 
 // devtoolsPort returns the CDP port of the provider's running browser, read from

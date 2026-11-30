@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chimera/chimera/internal/canary"
 	"github.com/chimera/chimera/internal/config"
 	"github.com/chimera/chimera/internal/providers/webapi"
 )
@@ -95,7 +96,7 @@ func TestDoctorSessionExpirySurfaced(t *testing.T) {
 	}{
 		{"expired", jwtWithExp(now - 72*3600), statusFIX},
 		{"expiring soon", jwtWithExp(now + 48*3600), statusWARN},
-		{"healthy", jwtWithExp(now + 30*24*3600), statusOK},
+		{"healthy JWT is still only unverified", jwtWithExp(now + 30*24*3600), statusINFO},
 	}
 	for i, tc := range cases {
 		provider := fmt.Sprintf("p%d", i)
@@ -472,8 +473,8 @@ func TestDoctorResultsOnTempDirs(t *testing.T) {
 	if r := byName["version"]; r.Status != statusOK {
 		t.Fatalf("version: %+v", r)
 	}
-	if r := byName["auth/grok"]; r.Status != statusOK || !strings.Contains(r.Detail, "expiry unknown") {
-		t.Fatalf("grok session (cookie-custody): %+v", r)
+	if r := byName["auth/grok"]; r.Status != statusINFO || !strings.Contains(r.Detail, "liveness unverified") {
+		t.Fatalf("grok session (cookie-custody) must be INFO/unverified offline, never OK: %+v", r)
 	}
 	if r := byName["sessions"]; r.Status != statusWARN {
 		t.Fatalf("missing sessions dir should WARN: %+v", r)
@@ -486,5 +487,106 @@ func TestDoctorResultsOnTempDirs(t *testing.T) {
 	}
 	if r := byName["disk"]; r.Detail == "" {
 		t.Fatal("disk check should always produce a detail line")
+	}
+}
+
+// ── liveness: offline never says OK; --probe uses the canary verdict ────
+
+func TestRenderDoctorUnverifiedIsNotAllPassed(t *testing.T) {
+	out := renderDoctor([]checkResult{
+		{"version", statusOK, "chimera dev", ""},
+		{"auth/kimi", statusINFO, "file present, liveness unverified — 1 cookie(s)", unverifiedHint("kimi")},
+	})
+	if strings.Contains(out, "all checks passed") {
+		t.Fatalf("an unverified session must not read as all-passed:\n%s", out)
+	}
+	for _, want := range []string{"INFO", "1 session(s) present but unverified", "chimera doctor --probe", "chimera canary kimi"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// The 2026-12-01 failure: doctor said OK (kimi "74 days left", deepseek) while
+// every turn failed. With --probe, each row carries the canary's verdict.
+func TestDoctorProbeUsesCanaryClassifier(t *testing.T) {
+	dir := t.TempDir()
+	for _, p := range []string{"deepseek", "kimi", "glm", "grok"} {
+		sess := &webapi.Session{AccessToken: jwtWithExp(time.Now().Add(74 * 24 * time.Hour).Unix()), Cookies: map[string]string{"c": "v"}}
+		if err := webapi.WriteSession(sess, filepath.Join(dir, p+".json")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := checkProviderSessions(dir, []string{"deepseek", "kimi", "glm", "grok", "qwen"})
+	for _, r := range rows {
+		if r.Name != "auth/qwen" && r.Status != statusINFO {
+			t.Fatalf("offline row %s should be INFO before probing, got %+v", r.Name, r)
+		}
+	}
+
+	var asked []string
+	run := func(names []string) []canary.Result {
+		asked = append(asked, names...)
+		mk := func(p string, err error) canary.Result {
+			c := canary.Classify(err)
+			return canary.Result{Provider: p, Class: c, Stage: "turn", Detail: "x", Hint: canary.Hint(c, p), LatencyMS: 1200}
+		}
+		return []canary.Result{
+			mk("deepseek", errors.New("deepseek error 40003: INVALID_TOKEN")),
+			{Provider: "kimi", Class: canary.OK, Stage: "done", LatencyMS: 2100},
+			mk("glm", errors.New("deepseek: Messages too frequent. Try again later.")),
+			mk("grok", &webapi.HTTPError{Status: 403, Body: `{"error":{"code":7,"message":"Model is not found"}}`}),
+		}
+	}
+	got := probeProviderSessions(dir, rows, run)
+
+	if strings.Join(asked, ",") != "deepseek,kimi,glm,grok" {
+		t.Fatalf("probed %v, want the four providers with a session file (not qwen)", asked)
+	}
+	byName := map[string]checkResult{}
+	for _, r := range got {
+		byName[r.Name] = r
+	}
+	if r := byName["auth/deepseek"]; r.Status != statusFIX || !strings.Contains(r.Detail, "session_expired") || !strings.Contains(r.Hint, "chimera auth login deepseek") {
+		t.Errorf("deepseek 40003 must FIX as session_expired with the re-export hint: %+v", r)
+	}
+	if r := byName["auth/kimi"]; r.Status != statusOK || !strings.Contains(r.Detail, "live") {
+		t.Errorf("a probe turn that answered is the only OK: %+v", r)
+	}
+	if r := byName["auth/glm"]; r.Status != statusWARN || !strings.Contains(r.Detail, "rate_limited") {
+		t.Errorf("rate limit should WARN: %+v", r)
+	}
+	if r := byName["auth/grok"]; r.Status != statusFIX || !strings.Contains(r.Detail, "entitlement") {
+		t.Errorf("grok locked mode should FIX as entitlement: %+v", r)
+	}
+	if r := byName["auth/qwen"]; r.Status != statusWARN || !strings.Contains(r.Detail, "no session file") {
+		t.Errorf("missing file row must be kept as-is: %+v", r)
+	}
+}
+
+func TestDoctorResultsProbeWiresCanary(t *testing.T) {
+	root := t.TempDir()
+	cfg := &config.Config{AuthDir: filepath.Join(root, "auth_data"), LogDir: filepath.Join(root, "logs"), BrowserDataDir: root}
+	if err := webapi.WriteSession(&webapi.Session{AccessToken: "cookie-session", Cookies: map[string]string{"sso": "x"}},
+		filepath.Join(cfg.AuthDir, "grok.json")); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	results := doctorResults(doctorOptions{
+		Probe:       true,
+		SessionsDir: filepath.Join(root, "sessions"),
+		DotEnvPath:  filepath.Join(root, ".env"),
+		CanaryRun: func(names []string) []canary.Result {
+			called = true
+			return []canary.Result{{Provider: "grok", Class: canary.OK, Stage: "done"}}
+		},
+	}, cfg, nil)
+	if !called {
+		t.Fatal("--probe must run the canary")
+	}
+	for _, r := range results {
+		if r.Name == "auth/grok" && r.Status != statusOK {
+			t.Fatalf("probed grok should be OK: %+v", r)
+		}
 	}
 }

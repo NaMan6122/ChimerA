@@ -25,6 +25,11 @@ var ErrPowFailed = errors.New("pow failed")
 // ErrSessionExpired marks a rejected and unrefreshable credential.
 var ErrSessionExpired = errors.New("session expired")
 
+// ErrNoSession marks a session file that exists but carries no usable
+// credential (unparseable, empty token, empty cookie jar). A missing file is
+// reported with the os error (errors.Is(err, fs.ErrNotExist)) instead.
+var ErrNoSession = errors.New("no usable session")
+
 // HTTPError is a non-2xx response from a provider's web API.
 type HTTPError struct {
 	Status int

@@ -13,13 +13,67 @@
 |---|---|---|
 | `chimera_chat_requests_total` | provider, model, code | request outcomes; burn-rate denominator |
 | `chimera_response_duration_seconds` | provider, streaming | browser round-trip (buckets 1s–300s) |
-| `chimera_provider_errors_total` | provider, reason (`send_error`, `lock_timeout`) | why turns fail |
+| `chimera_provider_errors_total` | provider, reason (`lock_timeout`, or the canary class of a failed turn: `session_expired`, `protocol_drift`, `entitlement`, `waf_challenge`, `rate_limited`, `unreachable`) | why turns fail |
 | `chimera_lock_wait_seconds` | provider | contention; grows before `provider_busy` 504s |
 | `chimera_selector_fallback_total` | provider | **UI-change radar** — first-choice selector missed |
 | `chimera_echo_retry_total` | provider | scrape-quality signal (response contained the prompt) |
 | `chimera_http_requests_total` / `chimera_http_duration_seconds` | method, path, code | gateway-level traffic |
-| `chimera_provider_up` | provider | 1 after a passing login probe, else 0 |
+| `chimera_provider_up` | provider | 1 after a passing login probe, else 0 — **a login probe is not a turn**; see the canary below |
 | `chimera_provider_last_success_timestamp` | provider | freshness of last good turn |
+
+## Canary — does a real turn work right now?
+
+Login probes lie by omission. On 2026-12-01, after two weeks unattended, only
+1 of 7 browserless providers could answer a turn — yet grok, gemini and glm
+had all passed their login probe (quota call, nonce scrape, token refresh),
+deepseek's failed probe was waved through as "inconclusive", and
+`chimera doctor` said OK. Only a real turn proves the chat path.
+`chimera canary` sends one:
+
+```bash
+chimera canary                      # every provider with a session, one minimal turn each
+chimera canary deepseek --json      # one provider, machine-readable
+chimera canary --continuity         # + a second turn that must recall a codeword (upstream threading)
+chimera canary --interval 15m       # loop; serve /metrics and /canary on 127.0.0.1:9469
+```
+
+It drives the transports in-process (same constructor + `Init` as the
+`PROVIDER=all` pool), so no gateway has to be running. Each result is one of a
+closed set of classes, shared with `chimera doctor --probe`, the gateway's
+error `code` field and `chimera_provider_errors_total{reason}`:
+
+| Class | Meaning | Next action |
+|---|---|---|
+| `ok` | a real answer came back | — |
+| `session_expired` | credential rejected, or a guest/visitor credential | `chimera auth login <p>` |
+| `protocol_drift` | session alive, request rejected/garbled (or `--continuity` recall failed) | upgrade, or capture with `<P>_DUMP` and report |
+| `entitlement` | session alive, plan lacks the model/mode (grok "Model is not found") | pick an included model, or upgrade the plan |
+| `waf_challenge` | anti-bot wall (captcha, Cloudflare, baxia, google.com/sorry) | `chimera auth verify <p>` |
+| `rate_limited` | the account is throttled | wait |
+| `unreachable` | DNS/TCP/TLS/timeout/5xx | check the network |
+| `no_session` | no usable session file | `chimera auth login <p>` |
+
+Exit status is 1 if any probed provider is not `ok` (with `all`, providers
+that never had a session are listed but do not fail the run). Every probe is
+a real chat turn on the account and lands in its history; `--interval` below
+10s is refused. Transports that rotate refresh tokens (kimi, glm, qwen) write
+the rotated token back to `auth_data/` — a gateway already running against the
+same directory keeps the old one in memory, so prefer running the canary
+where no gateway shares the sessions, or restart the gateway after.
+
+With `--interval`, each round is published on the canary's own listener
+(`--metrics-addr`, default `127.0.0.1:9469`; `/metrics` Prometheus, `/canary`
+the last round as JSON):
+
+| Metric | Labels | Read it as |
+|---|---|---|
+| `chimera_canary_status` | provider, class | 1 for the latest class, 0 for every other class (all written, so no `absent()`) |
+| `chimera_canary_last_success_timestamp` | provider | last round classified `ok` |
+| `chimera_canary_latency_seconds` | provider | wall time of the latest probe (init + turns) |
+| `chimera_canary_runs_total` | provider, class | probes by outcome |
+
+Alert sketch: `chimera_canary_status{class="ok"} == 0` for 2 rounds, or
+`time() - chimera_canary_last_success_timestamp > 3600`.
 
 ## Logs
 

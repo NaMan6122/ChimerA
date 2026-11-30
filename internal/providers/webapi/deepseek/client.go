@@ -127,11 +127,14 @@ func decodeEnvelope(resp *http.Response) (*envelope, error) {
 		return nil, fmt.Errorf("%w: %s blocked (HTML, %d bytes)", webapi.ErrWAF, resp.Request.URL.Path, len(raw))
 	}
 	if resp.StatusCode != 200 {
-		return nil, &webapi.HTTPError{Status: resp.StatusCode, Body: snippet(raw)}
+		return nil, statusError(resp.StatusCode, raw)
 	}
 	var env envelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, fmt.Errorf("non-JSON: %s", snippet(raw))
+	}
+	if err := envelopeAuthError(&env); err != nil {
+		return nil, err
 	}
 	if env.Code != 0 {
 		return nil, fmt.Errorf("deepseek error %d: %s", env.Code, env.Msg)
@@ -140,6 +143,54 @@ func decodeEnvelope(resp *http.Response) (*envelope, error) {
 		return nil, fmt.Errorf("deepseek biz error %d: %s", env.Data.BizCode, env.Data.BizMsg)
 	}
 	return &env, nil
+}
+
+// isAuthCode reports DeepSeek's credential-rejection codes. 40003
+// INVALID_TOKEN was measured live (2026-12-01) on every call of a session left
+// idle for two weeks — while the pool logged the provider "ready", because only
+// an HTTP 401/403 counted as a dead session and the envelope arrives at HTTP
+// 200. 40001/40002 are the neighbouring missing/malformed-token codes of the
+// same family; the message check survives a renumbering.
+func isAuthCode(code int, msg string) bool {
+	switch code {
+	case 40001, 40002, 40003:
+		return true
+	}
+	m := strings.ToUpper(msg)
+	return strings.Contains(m, "INVALID_TOKEN") || strings.Contains(m, "MISSING_TOKEN") ||
+		strings.Contains(m, "TOKEN_EXPIRED") || strings.Contains(m, "AUTHORIZATION FAILED")
+}
+
+// envelopeAuthError returns ErrSessionExpired when the envelope carries an
+// auth code (top-level or biz), so callers print the re-export instruction
+// instead of a generic provider error. nil otherwise.
+func envelopeAuthError(env *envelope) error {
+	switch {
+	case env.Code != 0 && isAuthCode(env.Code, env.Msg):
+		return fmt.Errorf("%w: deepseek error %d: %s (re-export with: chimera auth login deepseek)",
+			webapi.ErrSessionExpired, env.Code, env.Msg)
+	case env.Data.BizCode != 0 && isAuthCode(env.Data.BizCode, env.Data.BizMsg):
+		return fmt.Errorf("%w: deepseek biz error %d: %s (re-export with: chimera auth login deepseek)",
+			webapi.ErrSessionExpired, env.Data.BizCode, env.Data.BizMsg)
+	}
+	return nil
+}
+
+// statusError maps a non-200 JSON answer. A body carrying an auth code is a
+// dead session: ErrSessionExpired, still wrapping the HTTPError so the
+// retry/fallback machinery sees the status. Anything else — including a bare
+// 401, which Init already treats as a rejection and the canary classifier
+// reads as session_expired — stays a plain HTTPError (fallback reason
+// "unauthorized").
+func statusError(status int, raw []byte) error {
+	he := &webapi.HTTPError{Status: status, Body: snippet(raw)}
+	var env envelope
+	if json.Unmarshal(raw, &env) == nil {
+		if err := envelopeAuthError(&env); err != nil {
+			return fmt.Errorf("%w [%w]", err, he)
+		}
+	}
+	return he
 }
 
 // CreateChatSession creates a conversation and returns its id. The id is nested
@@ -260,12 +311,20 @@ func (c *Client) Send(sessionID, parentID, prompt string, thinking bool) (*Strea
 		if len(raw) > 0 && raw[0] == '<' {
 			return nil, fmt.Errorf("%w: completion blocked (HTML, %d bytes)", webapi.ErrWAF, len(raw))
 		}
-		return nil, &webapi.HTTPError{Status: resp.StatusCode, Body: snippet(raw)}
+		return nil, statusError(resp.StatusCode, raw)
 	}
 	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		if len(raw) > 0 && raw[0] == '<' {
 			return nil, fmt.Errorf("%w: completion blocked (HTML, %d bytes)", webapi.ErrWAF, len(raw))
+		}
+		// A dead token on the completion call answers 200 + a JSON envelope
+		// instead of a stream: surface the auth verdict, not a content type.
+		var env envelope
+		if json.Unmarshal(raw, &env) == nil {
+			if err := envelopeAuthError(&env); err != nil {
+				return nil, err
+			}
 		}
 		return nil, fmt.Errorf("unexpected content-type %q: %s", ct, snippet(raw))
 	}

@@ -57,6 +57,12 @@ type Metrics struct {
 	ProviderUp        *prometheus.GaugeVec
 	ProviderLastOK    *prometheus.GaugeVec
 
+	// Canary (chimera canary --interval): one real turn per provider.
+	CanaryStatus      *prometheus.GaugeVec
+	CanaryLastSuccess *prometheus.GaugeVec
+	CanaryLatency     *prometheus.GaugeVec
+	CanaryRuns        *prometheus.CounterVec
+
 	mu          sync.Mutex
 	lastSuccess map[string]time.Time
 	lastCheck   map[string]ProviderCheck
@@ -125,11 +131,28 @@ func New() *Metrics {
 		Name: "chimera_provider_last_success_timestamp",
 		Help: "Unix time of the last successful provider response.",
 	}, []string{"provider"})
+	m.CanaryStatus = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "chimera_canary_status",
+		Help: "1 for the class of the provider's latest canary turn, 0 for every other class (ok, session_expired, protocol_drift, waf_challenge, rate_limited, unreachable, no_session).",
+	}, []string{"provider", "class"})
+	m.CanaryLastSuccess = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "chimera_canary_last_success_timestamp",
+		Help: "Unix time of the provider's last canary turn classified ok.",
+	}, []string{"provider"})
+	m.CanaryLatency = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "chimera_canary_latency_seconds",
+		Help: "Wall time of the provider's latest canary probe (init + turns).",
+	}, []string{"provider"})
+	m.CanaryRuns = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "chimera_canary_runs_total",
+		Help: "Canary probes by provider and resulting class.",
+	}, []string{"provider", "class"})
 	m.reg.MustRegister(
 		m.ChatRequests, m.ResponseDuration, m.ProviderErrors, m.LockWait,
 		m.SelectorFallback, m.EchoRetry, m.ToolNameReject, m.TransportFallback,
 		m.PowSolve, m.HTTPRequests, m.HTTPDuration,
 		m.ProviderUp, m.ProviderLastOK,
+		m.CanaryStatus, m.CanaryLastSuccess, m.CanaryLatency, m.CanaryRuns,
 	)
 	return m
 }
@@ -158,6 +181,28 @@ func (m *Metrics) RecordSuccess(provider string) {
 	m.lastSuccess[provider] = now
 	m.mu.Unlock()
 	m.ProviderLastOK.WithLabelValues(provider).Set(float64(now.Unix()))
+}
+
+// RecordCanary publishes one canary result. class is the latest class and
+// classes the full closed vocabulary: every class gauge is written (1 for the
+// current one, 0 for the rest) so `chimera_canary_status{class="ok"} == 0`
+// alerts work without absent() gymnastics and a recovered provider never
+// keeps a stale 1 on its old failure class.
+func (m *Metrics) RecordCanary(provider, class string, classes []string, latency time.Duration) {
+	for _, c := range classes {
+		v := 0.0
+		if c == class {
+			v = 1
+		}
+		m.CanaryStatus.WithLabelValues(provider, c).Set(v)
+	}
+	m.CanaryRuns.WithLabelValues(provider, class).Inc()
+	if latency >= 0 {
+		m.CanaryLatency.WithLabelValues(provider).Set(latency.Seconds())
+	}
+	if class == "ok" {
+		m.CanaryLastSuccess.WithLabelValues(provider).Set(float64(time.Now().Unix()))
+	}
 }
 
 // Snapshot builds health entries for the given providers (name -> model).
@@ -281,6 +326,11 @@ func RecordLoginCheck(provider string, loggedIn bool, errStr string) {
 // RecordSuccess stores last-success state on Default.
 func RecordSuccess(provider string) {
 	Default.RecordSuccess(provider)
+}
+
+// RecordCanary publishes one canary result on Default.
+func RecordCanary(provider, class string, classes []string, latency time.Duration) {
+	Default.RecordCanary(provider, class, classes, latency)
 }
 
 // Snapshot builds health entries from Default for name -> model.

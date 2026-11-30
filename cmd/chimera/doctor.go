@@ -2,13 +2,18 @@ package main
 
 // doctor.go — `chimera doctor`: a local health check for a Chimera install.
 //
-// Everything here runs on local disk and localhost. Only --probe reaches a
-// listening gateway's /v1/health/providers (with API_TOKEN when set), and
-// only to read it. Sessions are summarized by NAME and EXPIRY only — cookie
-// values and tokens are never echoed, which is asserted by test.
+// By default everything here runs on local disk and localhost, and a session
+// file is reported as "file present, liveness unverified" (INFO), never OK: a
+// parseable file and a far-off exp claim proved nothing on 2026-12-01, when
+// doctor said OK for sessions whose every turn failed. --probe is the one
+// mode that leaves the machine: it sends one real minimal turn per session
+// through the in-process canary (internal/canary) and reads each listening
+// gateway's /v1/health/providers (with API_TOKEN when set). Sessions are
+// summarized by NAME and EXPIRY only — cookie values and tokens are never
+// echoed, which is asserted by test.
 //
-// Checks report OK / WARN / FIX with a concrete hint; a FIX turns the exit
-// status 1 so scripts can gate on it.
+// Checks report OK / WARN / FIX / INFO with a concrete hint; a FIX turns the
+// exit status 1 so scripts can gate on it.
 
 import (
 	"encoding/json"
@@ -27,7 +32,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chimera/chimera/internal/canary"
 	"github.com/chimera/chimera/internal/config"
+	"github.com/chimera/chimera/internal/logging"
 	"github.com/chimera/chimera/internal/providers/webapi"
 	"github.com/chimera/chimera/internal/sessions"
 	"github.com/chimera/chimera/internal/spin"
@@ -38,11 +45,17 @@ const doctorUsage = `Usage: chimera doctor [--probe] [-dir <sessions-dir>]
 Local health check for this Chimera install: binary version, sessions
 transcripts, auth_data session files (names and expiry only — secret values
 are never printed), gateway ports 8000-8015, pdftotext availability, disk
-space, and .env key sanity. Local disk and localhost only.
+space, and .env key sanity. Local disk and localhost only, unless --probe.
+
+Offline, a session file can only be "present, liveness unverified" (INFO):
+only a real turn proves a session works.
 
 Flags:
-  --probe   additionally ask each listening gateway for /v1/health/providers
-            (sends API_TOKEN when it is set) and print per-provider state
+  --probe   send one real minimal turn per stored session (the same in-process
+            check as ` + "`chimera canary`" + `) and classify it — ok, session_expired,
+            protocol_drift, entitlement, waf_challenge, rate_limited,
+            unreachable; also ask each listening gateway for
+            /v1/health/providers (sends API_TOKEN when it is set)
   -dir      sessions (transcript) directory (default: $CHIMERA_SESSIONS_DIR,
             else ~/.local/share/chimera/sessions)
 
@@ -56,6 +69,10 @@ const (
 	statusOK   checkStatus = "OK"
 	statusWARN checkStatus = "WARN"
 	statusFIX  checkStatus = "FIX"
+	// statusINFO is a fact that is not a verdict: a session file that is
+	// present and parseable, whose liveness only a real turn can establish
+	// (doctor --probe, chimera canary). Never counted as passing.
+	statusINFO checkStatus = "INFO"
 )
 
 // checkResult is one check's outcome. Detail is safe to print: it must
@@ -73,7 +90,13 @@ type doctorOptions struct {
 	SessionsDir string
 	DotEnvPath  string
 	Ports       []int
+	// CanaryRun replaces the in-process canary for --probe (tests). nil uses
+	// canary.Run against the loaded config.
+	CanaryRun func(names []string) []canary.Result
 }
+
+// doctorProbeTimeout bounds each provider's --probe turn.
+const doctorProbeTimeout = 60 * time.Second
 
 // doctorScanPorts is the gateway port range doctor scans (localhost only).
 func doctorScanPorts() []int {
@@ -87,7 +110,7 @@ func doctorScanPorts() []int {
 // runDoctor handles `chimera doctor ...` and exits.
 func runDoctor(args []string) {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
-	probe := fs.Bool("probe", false, "also query each listening gateway's /v1/health/providers")
+	probe := fs.Bool("probe", false, "send one real turn per session (canary) and query each listening gateway's /v1/health/providers")
 	dir := fs.String("dir", spin.DefaultSessionsDir(), "sessions (transcript) directory")
 	if err := fs.Parse(args); err != nil {
 		fmt.Fprint(os.Stderr, doctorUsage)
@@ -101,6 +124,11 @@ func runDoctor(args []string) {
 	// config.Load validates env and creates the data directories the same
 	// way the gateway would; a failure is itself a finding, not a crash.
 	cfg, cfgErr := config.Load()
+	if cfg != nil && *probe {
+		// --probe drives provider transports in-process; their logs belong
+		// in LOG_DIR, not interleaved with the report.
+		logging.Configure(cfg.LogDir, cfg.LogLevel, false)
+	}
 
 	results := doctorResults(doctorOptions{
 		Probe:       *probe,
@@ -135,7 +163,19 @@ func doctorResults(opts doctorOptions, cfg *config.Config, cfgErr error) []check
 	}
 
 	out = append(out, checkSessionsDir(opts.SessionsDir))
-	out = append(out, checkProviderSessions(authDir, sessionProviderNames())...)
+	sessionRows := checkProviderSessions(authDir, sessionProviderNames())
+	if opts.Probe {
+		run := opts.CanaryRun
+		if run == nil && cfg != nil {
+			run = func(names []string) []canary.Result {
+				return canary.Run(cfg, names, canary.Options{Timeout: doctorProbeTimeout})
+			}
+		}
+		if run != nil {
+			sessionRows = probeProviderSessions(authDir, sessionRows, run)
+		}
+	}
+	out = append(out, sessionRows...)
 	out = append(out, checkGatewayPorts(opts.Ports, opts.Probe, apiTokenForProbe())...)
 	out = append(out, checkPdfTool(exec.LookPath))
 	out = append(out, checkDiskSpace("browser_data", browserDir))
@@ -248,14 +288,80 @@ func checkProviderSessions(authDir string, names []string) []checkResult {
 				fmt.Sprintf("%s; token expires %s (%.1f days)", cookies, st.ExpiresAt.Format("2006-01-02"), st.DaysRemain),
 				"run: chimera auth login " + p})
 		case st.HasExpiry:
-			out = append(out, checkResult{"auth/" + p, statusOK,
-				fmt.Sprintf("%s; token expires %s (%.0f days)", cookies, st.ExpiresAt.Format("2006-01-02"), st.DaysRemain), ""})
+			// A far-off exp claim is not liveness: on 2026-12-01 a kimi token
+			// "valid for 74 days" was already refused by the refresh endpoint.
+			out = append(out, checkResult{"auth/" + p, statusINFO,
+				fmt.Sprintf("file present, liveness unverified — %s; token exp %s (%.0f days, says nothing about server-side revocation)",
+					cookies, st.ExpiresAt.Format("2006-01-02"), st.DaysRemain),
+				unverifiedHint(p)})
 		default:
-			out = append(out, checkResult{"auth/" + p, statusOK,
-				cookies + "; token expiry unknown (cookie-custody marker)", ""})
+			out = append(out, checkResult{"auth/" + p, statusINFO,
+				"file present, liveness unverified — " + cookies + "; cookie custody, no expiry to read offline",
+				unverifiedHint(p)})
 		}
 	}
 	return out
+}
+
+// unverifiedHint names the commands that turn "file present" into a verdict.
+func unverifiedHint(p string) string {
+	return "verify with a real turn: chimera doctor --probe  (or: chimera canary " + p + ")"
+}
+
+// probeProviderSessions replaces the offline row of every provider whose
+// session file loads (and that has a browserless transport) with the verdict
+// of one real canary turn, classified with the shared canary vocabulary. Rows
+// for missing or unreadable files are kept: there is nothing to probe.
+// Expired-JWT rows are probed too — qwen, for one, mints a fresh access token
+// from its refresh cookie, so an old exp claim is not the last word.
+func probeProviderSessions(authDir string, rows []checkResult, run func([]string) []canary.Result) []checkResult {
+	var names []string
+	idx := map[string]int{}
+	for i, r := range rows {
+		p, ok := strings.CutPrefix(r.Name, "auth/")
+		if !ok {
+			continue
+		}
+		if _, ok := webapi.Lookup(p); !ok {
+			continue
+		}
+		if _, err := webapi.LoadSession(filepath.Join(authDir, p+".json")); err != nil {
+			continue
+		}
+		names = append(names, p)
+		idx[p] = i
+	}
+	if len(names) == 0 {
+		return rows
+	}
+	out := append([]checkResult(nil), rows...)
+	for _, res := range run(names) {
+		i, ok := idx[res.Provider]
+		if !ok {
+			continue
+		}
+		out[i] = canaryCheck(res)
+	}
+	return out
+}
+
+// canaryCheck maps one canary result onto a doctor line. Waiting fixes a rate
+// limit or a network blip (WARN); every other failure needs the user (FIX).
+func canaryCheck(r canary.Result) checkResult {
+	name := "auth/" + r.Provider
+	lat := (time.Duration(r.LatencyMS) * time.Millisecond).Round(100 * time.Millisecond)
+	if r.OK() {
+		return checkResult{name, statusOK, fmt.Sprintf("live — probe turn answered in %s", lat), ""}
+	}
+	status := statusFIX
+	if r.Class == canary.RateLimited || r.Class == canary.Unreachable {
+		status = statusWARN
+	}
+	hint := r.Hint
+	if hint == "" {
+		hint = canary.Hint(r.Class, r.Provider)
+	}
+	return checkResult{name, status, fmt.Sprintf("probe: %s at %s — %s", r.Class, r.Stage, r.Detail), hint}
 }
 
 // timeouts for the localhost probes; a dead-but-open port must not hang doctor.
@@ -593,7 +699,7 @@ func envKeyOf(line string) (string, bool) {
 func renderDoctor(results []checkResult) string {
 	var b strings.Builder
 	b.WriteString("chimera doctor\n\n")
-	fix, warn := 0, 0
+	fix, warn, unverified := 0, 0, 0
 	for _, r := range results {
 		fmt.Fprintf(&b, "%-4s %-12s %s\n", string(r.Status), r.Name, r.Detail)
 		if r.Hint != "" {
@@ -604,6 +710,8 @@ func renderDoctor(results []checkResult) string {
 			fix++
 		case statusWARN:
 			warn++
+		case statusINFO:
+			unverified++
 		}
 	}
 	b.WriteString("\n")
@@ -614,8 +722,13 @@ func renderDoctor(results []checkResult) string {
 		fmt.Fprintf(&b, "%d fix(es) — items marked FIX need action.\n", fix)
 	case warn > 0:
 		fmt.Fprintf(&b, "no fixes needed, %d warning(s).\n", warn)
+	case unverified > 0:
+		b.WriteString("no fixes needed.\n")
 	default:
 		b.WriteString("all checks passed.\n")
+	}
+	if unverified > 0 {
+		fmt.Fprintf(&b, "%d session(s) present but unverified — only a real turn proves one works: chimera doctor --probe\n", unverified)
 	}
 	return b.String()
 }

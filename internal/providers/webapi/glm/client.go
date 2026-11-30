@@ -226,7 +226,10 @@ func (c *Client) Refresh() error {
 		return fmt.Errorf("glm refresh decode: %w", err)
 	}
 	if wrap.Result.AccessToken == "" {
-		return fmt.Errorf("glm refresh rejected: status=%d message=%q (session stale — re-export)", wrap.Status, wrap.Message)
+		// HTTP 200 with no token is the vendor's body-level rejection of the
+		// refresh credential: the same verdict as a 401, so the same sentinel
+		// (otherwise callers print a generic error instead of re-export).
+		return fmt.Errorf("%w: glm refresh rejected: status=%d message=%q (session stale — re-export)", webapi.ErrSessionExpired, wrap.Status, wrap.Message)
 	}
 	c.access = wrap.Result.AccessToken
 	c.accessUntil = time.Now().Add(accessTTL)

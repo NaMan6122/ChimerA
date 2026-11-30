@@ -7,6 +7,70 @@ see [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md).
 
 ## [Unreleased]
 
+Health checks that cannot lie. A live test after two weeks unattended found 1
+of 7 browserless providers working while `chimera doctor` reported OK and the
+`PROVIDER=all` pool logged every provider "ready".
+
+### Added
+
+- **`chimera canary [provider|all] [--json] [--continuity] [--interval dur]`**:
+  one real minimal turn per provider with a session, driven in-process through
+  the browserless transports (no gateway needed), classified into a closed
+  vocabulary — `ok`, `session_expired`, `protocol_drift`, `entitlement`,
+  `waf_challenge`, `rate_limited`, `unreachable`, `no_session` — with latency
+  and a next action per failure. `--continuity` adds a second turn that must
+  recall a codeword (proves upstream threading). Human table by default,
+  `--json` for scripts, exit 1 if anything probed is not ok. `--interval`
+  loops and serves `chimera_canary_status{provider,class}`,
+  `chimera_canary_last_success_timestamp`, `chimera_canary_latency_seconds`
+  and `chimera_canary_runs_total` on `--metrics-addr` (default
+  `127.0.0.1:9469`). See docs/OBSERVABILITY.md.
+- **`internal/canary.Classify`**: the shared error → class mapping, built from
+  the real failure strings (DeepSeek `40003 INVALID_TOKEN`, Kimi refresh
+  `HTTP 401`, GLM guest-session `429 status 10061`, grok `Model is not found`,
+  qwen `RGV587_ERROR`, DeepSeek "Messages too frequent", gemini `[["e",4,…]]`).
+- **`webapi.ErrNoSession`**: `LoadSession` wraps it for a present-but-unusable
+  file (unparseable, empty token or cookie jar).
+
+### Changed
+
+- **`chimera doctor` no longer says OK for a session it has not tested.**
+  Offline, a parseable session file is `INFO — file present, liveness
+  unverified` (a far-off JWT `exp` is not liveness: a kimi token "valid for 74
+  days" was already refused). `doctor --probe` now sends the canary turn per
+  session and reports its class (OK only for a real answer; FIX for
+  session_expired / protocol_drift / entitlement / waf_challenge; WARN for
+  rate_limited / unreachable), in addition to reading each gateway's
+  `/v1/health/providers`.
+- **Gateway provider errors are classified**: the OpenAI-style error gains
+  `code` (the canary class) and the message ends with the next action
+  (`re-export the session: chimera auth login deepseek`). HTTP status and
+  `type: provider_error` are unchanged. The same applies to streaming error
+  chunks and the MCP `chat` tool.
+- **`chimera_provider_errors_total{reason}`**: failed turns are labelled with
+  their class instead of the generic `send_error` (`lock_timeout` unchanged).
+- The pool's startup line says what it proved: "login probe passed, turns
+  unverified", and a skipped provider's warning names its class and fix.
+- `chimera auth check` points at `chimera canary` for the live check.
+
+### Fixed
+
+- **DeepSeek `40003 INVALID_TOKEN` is `ErrSessionExpired`** (also 40001/40002
+  and `*_TOKEN` messages, at HTTP 200 or not, on every endpoint including the
+  completion call). Previously Init waved it through as "probe inconclusive",
+  the pool logged deepseek "ready", and every turn failed as a generic
+  `provider_error`; now Init rejects the session and users get the re-export
+  message.
+- GLM: a body-level refresh rejection (HTTP 200, no token) wraps
+  `ErrSessionExpired`. Qwen: a refused refresh (401/403) or a missing
+  `refresh_token` cookie wraps `ErrSessionExpired`. Gemini: `/app` without an
+  `SNlM0e` nonce wraps `ErrSessionExpired`.
+
+### Deprecated
+
+- `scripts/provider_assessment.py` covered 3 of 8 providers; it is now a thin
+  wrapper that forwards to `chimera canary`.
+
 ## [v0.5.0](https://github.com/NaMan6122/ChimerA/releases/tag/v0.5.0) — 2026-11-14
 
 One gateway, every subscription — browserless. `PROVIDER=all` now serves every
