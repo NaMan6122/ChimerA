@@ -182,7 +182,10 @@ func (c *Client) ScrapeNonce() error {
 	nonce := firstMatch(nonceRe, html)
 	bl := firstMatch(blRe, html)
 	if nonce == "" {
-		return fmt.Errorf("no SNlM0e on /app — jar not authenticated (re-export the session) or page changed")
+		// Google serves /app to anonymous visitors too, just without the
+		// nonce, so the overwhelmingly likely cause is a dead jar: say so with
+		// the sentinel (the gateway then prints the re-export command).
+		return fmt.Errorf("%w: no SNlM0e on /app — jar not authenticated (re-export the session) or page changed", webapi.ErrSessionExpired)
 	}
 	c.mu.Lock()
 	c.nonce, c.buildLabel, c.scrapedAt = nonce, bl, time.Now()

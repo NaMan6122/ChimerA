@@ -250,8 +250,15 @@ selector-fallback radar. Grafana dashboard and alert rules ship in `docker/`.
 | 401 | `unauthorized` | bad/missing Bearer |
 | 429 | `rate_limit_exceeded` | global token bucket empty |
 | 429 | `quota_exceeded` | tenant's monthly `QUOTA_MONTHLY_REQUESTS` exhausted |
-| 500 | `provider_error` | provider failure mid-turn |
+| 500 | `provider_error` | provider failure mid-turn; `error.code` carries the class (see below) |
 | 504 | `provider_busy` | provider lock held past the timeout budget |
+
+A `provider_error` also carries `error.code` — the same closed vocabulary
+`chimera canary` reports: `session_expired`, `protocol_drift`, `entitlement`,
+`waf_challenge`, `rate_limited`, `unreachable` — and the message ends with the
+next action, e.g.
+`{"error":{"type":"provider_error","code":"session_expired","message":"provider error (session_expired): session expired: deepseek error 40003: INVALID_TOKEN … — re-export the session: chimera auth login deepseek"}}`.
+The HTTP status stays 500 for compatibility.
 
 ---
 

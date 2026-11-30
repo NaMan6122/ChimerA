@@ -83,6 +83,13 @@ func main() {
 		return
 	}
 
+	// `chimera canary` drives each provider in-process for one real turn and
+	// classifies the outcome; no gateway needed.
+	if len(os.Args) > 1 && os.Args[1] == "canary" {
+		runCanary(os.Args[2:])
+		return
+	}
+
 	if len(os.Args) > 1 && (os.Args[1] == "-version" || os.Args[1] == "--version") {
 		fmt.Printf("chimera %s\n", version)
 		return
@@ -119,11 +126,12 @@ func main() {
 		fmt.Fprintln(os.Stderr, "  setup:    chimera init                  (machine-wide settings, once)")
 		fmt.Fprintln(os.Stderr, "            chimera config                (what it resolved, and why)")
 		fmt.Fprintln(os.Stderr, "            chimera smoke                 (health, models, one real answer)")
+		fmt.Fprintln(os.Stderr, "            chimera canary [provider|all] (one real turn per provider, classified)")
 		fmt.Fprintln(os.Stderr, "  backends: chimera up [provider|all]     (first free port in 8000-8011)")
 		fmt.Fprintln(os.Stderr, "            chimera-kimi, chimera-gpt, …  (same thing, one word)")
 		fmt.Fprintln(os.Stderr, "  auth:     chimera auth login|status|check")
 		fmt.Fprintln(os.Stderr, "  sessions: chimera sessions list|show|export")
-		fmt.Fprintln(os.Stderr, "  doctor:   chimera doctor [--probe]            (local install health check)")
+		fmt.Fprintln(os.Stderr, "  doctor:   chimera doctor [--probe]            (local install health check; --probe makes real turns)")
 		fmt.Fprintln(os.Stderr, "  harness:  chimera-spin \"<task>\"          (separate binary, needs a running gateway)")
 		os.Exit(2)
 	}

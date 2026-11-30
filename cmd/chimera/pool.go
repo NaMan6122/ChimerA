@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/chimera/chimera/internal/browser"
+	"github.com/chimera/chimera/internal/canary"
 	"github.com/chimera/chimera/internal/config"
 	"github.com/chimera/chimera/internal/providers"
 	"github.com/chimera/chimera/internal/providers/webapi"
@@ -63,7 +64,8 @@ func initPooledProviders(cfg *config.Config) (*pooledSet, error) {
 
 			web := ctor(&childCfg)
 			if err := web.Init(nil, &childCfg); err != nil {
-				log_.Warnf("pooled webapi: skipping %s (session unusable: %v)", name, err)
+				class := canary.Classify(err)
+				log_.Warnf("pooled webapi: skipping %s (%s: %v) — %s", name, class, err, canary.Hint(class, name))
 				telemetry.RecordLoginCheck(name, false, err.Error())
 				continue
 			}
@@ -72,7 +74,10 @@ func initPooledProviders(cfg *config.Config) (*pooledSet, error) {
 			ps.mutexes[name] = &sync.Mutex{}
 			logSessionExpiry(web)
 			telemetry.RecordLoginCheck(name, true, "")
-			log_.Infof("Pooled provider %q ready (model=%s, transport=webapi)", name, web.ModelID())
+			// Init proves the login probe (refresh, nonce, quota), not the chat
+			// path: on 2026-12-01 every one of those passed for providers whose
+			// every turn failed. Say so instead of a bare "ready".
+			log_.Infof("Pooled provider %q ready (model=%s, transport=webapi; login probe passed, turns unverified — `chimera canary %s` sends a real one)", name, web.ModelID(), name)
 		}
 	}
 
