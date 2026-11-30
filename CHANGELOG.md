@@ -123,6 +123,13 @@ git hooks — plus upstream session forking.
 
 ### Fixed
 
+- **Kimi:** answers no longer leak `<REF>memory✦sandbox:///…</REF>` reference
+  spans (emitted when account memory is on) — same class as ChatGPT's
+  `<MemoryCite/>`. A literal `<REF>` without a URI is left alone.
+- `.env.example` binds `API_HOST=127.0.0.1` (matching `chimera init`) instead of
+  `0.0.0.0` next to the public sample token; Docker images are unaffected.
+- `TestMonitorStartReadStop` waits 10 s (was 3 s) for the process to exit —
+  it flaked under `-race` on a loaded CI runner.
 - **Grok:** free accounts failed every turn with `403 Model is not found` —
   grok.com now gates the `auto`, `expert` and `heavy` modes behind SuperGrok
   tiers. The transport asks `/rest/modes` at startup and falls back to the
