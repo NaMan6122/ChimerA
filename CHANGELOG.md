@@ -17,6 +17,11 @@ see [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md).
   a clear message. chatglm.cn issues every visitor a refresh token before
   sign-in; an early harvest stored one, which refreshed fine but now fails
   every turn with `429 status 10061` since the site stopped serving guests.
+- **Gemini:** an expired Google session was reported healthy — `/app`
+  redirects a dead jar to the Google sign-in page, which carries its own
+  `SNlM0e` nonce, so every turn then failed with an opaque
+  `400 [["e",4,…]]`. The redirect now maps to `ErrSessionExpired` with the
+  re-login command.
 - Startup hint for a missing session pointed at a removed spike script; it
   now says `chimera auth login <provider>`.
 - **ChatGPT:** answers no longer leak `<MemoryCite />` tags (accounts with
