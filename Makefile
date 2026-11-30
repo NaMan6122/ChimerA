@@ -1,4 +1,4 @@
-.PHONY: build run vet test dist clean docker
+.PHONY: build spin ask run vet test dist clean docker
 
 BINARY=chimera
 PKG=./...
@@ -8,6 +8,10 @@ build:
 
 spin:
 	go build -ldflags="-s -w" -o chimera-spin ./cmd/chimera-spin
+
+# One-shot pipe client (stdlib-only): git diff | ./chimera-ask "review this"
+ask:
+	CGO_ENABLED=0 go build -ldflags="-s -w" -o chimera-ask ./cmd/chimera-ask
 
 run:
 	go run ./cmd/chimera

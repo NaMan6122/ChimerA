@@ -7,6 +7,34 @@ see [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md).
 
 ## [Unreleased]
 
+### Added — lightweight clients
+
+- **`chimera ask` / `chimera-ask`**: a one-shot, pipe-friendly client.
+  `git diff | chimera ask "review this"` attaches stdin as fenced context;
+  `-s NAME` maps a name to a persisted session id so later runs continue the
+  same upstream conversation (`--sessions` lists them, `--new` starts one over,
+  `-c` follows up the last ask). `--stream` defaults on for a terminal,
+  `--json` prints raw output, `--base-url`/`--token` or
+  `CHIMERA_BASE_URL`/`CHIMERA_TOKEN`/`API_TOKEN`. Exit codes `0` ok, `1`
+  provider error (including the HTTP-200 error delivered inside an SSE
+  stream), `2` usage, `3` no gateway reachable. Ships both as a gateway
+  subcommand and as a stdlib-only `chimera-ask` binary (~6 MB vs the
+  gateway's ~22 MB) in every release archive, `./build.sh ask`, and the
+  Homebrew formula.
+- **`scripts/chimera.sh`**: the same core in one POSIX `sh` file needing only
+  `curl` (`jq` optional, sed/awk fallback), for machines where nothing can be
+  installed.
+- **`examples/hooks/`**: `prepare-commit-msg` drafts a commit message from the
+  staged diff, `pre-push` prints an advisory review per branch; both fail open
+  with short timeouts and never block by default.
+
+### Changed
+
+- Gateway discovery moved from `cmd/chimera-chat` into a shared stdlib-only
+  `internal/discover` package, so `chimera-chat` and `chimera ask` find
+  gateways the same way. `chimera ask` identifies gateways through the
+  unauthenticated, un-rate-limited `GET /` rather than `/v1/models`, so
+  discovery does not spend the token bucket its own turn needs.
 ### Added — CI and automations
 
 - **The relay pattern ([docs/CI.md](docs/CI.md))**: the gateway on your

@@ -249,6 +249,20 @@ selector-fallback radar. Grafana dashboard and alert rules ship in `docker/`.
   conversation opening and only the new delta is sent upstream — turn 2 of a
   48k-char transcript carries ~400 chars, not the whole history.
 - `Content-Type: application/json` required.
+- The lightweight clients — `chimera ask` / `chimera-ask`, the curl-only
+  `scripts/chimera.sh`, and the git hooks in `examples/hooks/` — are built on
+  exactly this: one user message per request plus a stable `X-Session-Id`.
+  See [Lightweight clients](../README.md#lightweight-clients).
+
+### Errors inside a stream
+
+`stream:true` commits `200` and the SSE headers before the provider answers,
+so a provider failure cannot change the status code. It arrives as one chunk
+whose `delta.content` starts with `Error: ` **and** which carries
+`finish_reason` in the same chunk (a real answer's finish chunk is empty), and
+the stream closes **without** `data: [DONE]`. A client should treat either
+signal as a failed turn; `chimera ask` exits `1` and never prints the chunk as
+the answer.
 
 ---
 

@@ -15,6 +15,7 @@ last_copied_card.txt
 # Root build artifact only: a bare "chimera-spin" would also ignore the
 # cmd/chimera-spin source directory.
 /chimera-spin
+/chimera-ask
 
 # Python
 __pycache__/

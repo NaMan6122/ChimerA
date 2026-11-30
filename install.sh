@@ -19,7 +19,7 @@
 #
 # Layout is identical to ./build.sh, so the two install paths are
 # interchangeable and both upgrade in place:
-#   $PREFIX/share/chimera/versions/<version>/{chimera,chimera-spin,chimera-chat}
+#   $PREFIX/share/chimera/versions/<version>/{chimera,chimera-spin,chimera-chat,chimera-ask}
 #   $PREFIX/bin/<name>  ->  versioned binary
 set -euo pipefail
 
@@ -38,9 +38,9 @@ WHAT THIS SCRIPT DOES (nothing else)
   1. Detects your OS and architecture (macOS / Linux, amd64 / arm64).
   2. Resolves the release to install: $CHIMERA_VERSION if set, else the
      latest GitHub release.
-  3. Downloads chimera_<ver>_<os>_<arch>.tar.gz — ONE archive holding all
-     three binaries (chimera gateway, chimera-spin harness, chimera-chat TUI)
-     plus LICENSE and README.md.
+  3. Downloads chimera_<ver>_<os>_<arch>.tar.gz — ONE archive holding every
+     binary (chimera gateway, chimera-spin harness, chimera-chat TUI,
+     chimera-ask one-shot client) plus LICENSE and README.md.
   4. Verifies the archive's sha256 against the release's checksums.txt and
      refuses to install on any mismatch. This step is mandatory; it is never
      skipped.
@@ -48,7 +48,7 @@ WHAT THIS SCRIPT DOES (nothing else)
      curl installs upgrade over each other:
 
          $PREFIX/share/chimera/versions/<version>/   the binaries (real files)
-         $PREFIX/bin/chimera chimera-spin chimera-chat   symlinks on PATH
+         $PREFIX/bin/chimera chimera-spin chimera-chat chimera-ask   symlinks
 
   It does not touch anything else: no root, no launchd/systemd, no config
   files, no browser. Uninstall = delete the symlinks in $PREFIX/bin and the
@@ -110,6 +110,7 @@ AFTER INSTALLING — SET UP A TRANSPORT (manually)
          chimera-spin -base-url http://localhost:8000/v1 -model chimera-chatgpt \
            -token chimera "Read README.md and count the sections."
          chimera-chat -list-backends        # TUI; probes local gateways :8000-8011
+         git diff | chimera-ask "review this"   # one-shot; -s NAME continues
 
   4. Point any OpenAI SDK at it: base_url http://localhost:8000/v1,
      api_key = your API_TOKEN. That is the whole integration.
@@ -278,7 +279,9 @@ main() {
     DEST="$PREFIX/share/chimera/versions/$VERSION"
     mkdir -p "$DEST" "$PREFIX/bin"
     tar -xzf "$TMP/$ART" -C "$DEST"
-    for name in chimera chimera-spin chimera-chat; do
+    for name in chimera chimera-spin chimera-chat chimera-ask; do
+        # chimera-ask is newer than some releases; their archives lack it.
+        [ -f "$DEST/$name" ] || continue
         chmod 0755 "$DEST/$name"
         ln -sfn "$DEST/$name" "$PREFIX/bin/$name"
         printf '    %s -> %s\n' "$PREFIX/bin/$name" "$DEST/$name"
