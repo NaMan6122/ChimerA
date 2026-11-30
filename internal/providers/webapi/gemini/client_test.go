@@ -2,6 +2,10 @@ package geminiweb
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -214,5 +218,29 @@ func TestModelHeader(t *testing.T) {
 	}
 	if arr[4] != "9d8ca3786ebdfbea" || arr[15] != float64(2) {
 		t.Fatalf("raw hash / thinking level wrong: %v", arr)
+	}
+}
+
+// TestScrapeNonceSignInRedirect: a dead jar lands on the Google sign-in page,
+// which carries its own SNlM0e — that must read as an expired session, not a
+// healthy nonce (measured 2026-12: every turn then answered 400 [["e",4]]).
+func TestScrapeNonceSignInRedirect(t *testing.T) {
+	signIn := `<html><title>Sign in - Google Accounts</title><script>{"SNlM0e":"AFsigninNonce","cfb2h":"boq_identityfrontendauthuiserver_20261119.04_p0"}</script></html>`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/app" {
+			http.Redirect(w, r, "/v3/signin/identifier?continue=gemini", http.StatusFound)
+			return
+		}
+		io.WriteString(w, signIn)
+	}))
+	defer srv.Close()
+	c := NewClient(testSession(), testTimeout, "auto", false)
+	c.BaseURL = srv.URL
+	err := c.ScrapeNonce()
+	if !errors.Is(err, webapi.ErrSessionExpired) {
+		t.Fatalf("ScrapeNonce on sign-in redirect = %v, want ErrSessionExpired", err)
+	}
+	if c.nonce != "" {
+		t.Fatalf("sign-in page nonce must not be stored, got %q", c.nonce)
 	}
 }

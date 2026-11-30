@@ -3,7 +3,10 @@ package grokweb
 import (
 	"encoding/base64"
 	"errors"
+	"io"
 	"math/rand"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -198,5 +201,51 @@ func TestChainFromAssistantNode(t *testing.T) {
 	}
 	if res.ResponseID != "assistant-1" {
 		t.Fatalf("responseID = %q — must be the assistant node", res.ResponseID)
+	}
+}
+
+// modesBody is a trimmed /rest/modes answer for a free account (measured 2026-12).
+const modesBody = `{"modes":[
+ {"id":"auto","availability":{"requiresUpgrade":{"minimumSubscriptionTier":"TIER_SUPERGROK_LITE"}}},
+ {"id":"fast","availability":{"available":{}}},
+ {"id":"expert","availability":{"requiresUpgrade":{"minimumSubscriptionTier":"TIER_SUPERGROK_LITE"}}},
+ {"id":"heavy","availability":{"requiresUpgrade":{"minimumSubscriptionTier":"TIER_SUPERGROK_HEAVY"}}},
+ {"id":"build","availability":{"available":{}}}],"defaultModeId":"fast"}`
+
+func TestPickMode(t *testing.T) {
+	cases := []struct{ body, want, got string }{
+		{modesBody, "auto", "fast"},  // locked → server default
+		{modesBody, "fast", "fast"},  // available → kept
+		{modesBody, "heavy", "fast"}, // locked → server default
+		{`{"modes":[{"id":"auto","availability":{"available":{}}},{"id":"expert","availability":{"available":{}}}],"defaultModeId":"auto"}`, "expert", "expert"}, // paid account keeps its choice
+		{`{"modes":[{"id":"fast","availability":{"available":{}}}],"defaultModeId":"build"}`, "auto", "fast"},                                                    // default not a chat mode → first available
+	}
+	for _, c := range cases {
+		got, err := pickMode([]byte(c.body), c.want)
+		if err != nil || got != c.got {
+			t.Errorf("pickMode(want=%q) = %q, %v; want %q", c.want, got, err, c.got)
+		}
+	}
+	if got, err := pickMode([]byte(`<html>`), "auto"); err == nil || got != "auto" {
+		t.Errorf("garbage body must keep the configured mode with an error, got %q, %v", got, err)
+	}
+}
+
+func TestResolveModeAgainstFake(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != modesPath || r.Method != "POST" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		io.WriteString(w, modesBody)
+	}))
+	defer srv.Close()
+	c := NewClient(testSession(), testTimeout, "auto")
+	c.BaseURL = srv.URL
+	from, to, err := c.ResolveMode()
+	if err != nil || from != "auto" || to != "fast" || c.modeID != "fast" {
+		t.Fatalf("ResolveMode = %q→%q (%v), client mode %q", from, to, err, c.modeID)
+	}
+	if p := buildPayload("hi", c.modeID, ""); p["modeId"] != "fast" {
+		t.Errorf("payload modeId = %v, want fast", p["modeId"])
 	}
 }

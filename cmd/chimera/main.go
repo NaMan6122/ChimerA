@@ -252,7 +252,7 @@ func main() {
 					}
 				case cfg.Transport == config.TransportWebAPI:
 					log_.Errorf("webapi transport unavailable: %v", err)
-					log_.Errorf("Export a session with: node scripts/webapi-spike/cdp-capture.mjs %s", cfg.Provider)
+					log_.Errorf("Export a session with: chimera auth login %s", cfg.Provider)
 					os.Exit(1)
 				default:
 					telemetry.ObserveTransportFallback(cfg.Provider, "webapi", "dom", "init_failed")
@@ -442,7 +442,7 @@ func runMCP(cfg *config.Config) {
 					log_.Infof("Provider %q ready (model=%s, transport=webapi)", web.Name(), web.ModelID())
 				case cfg.Transport == config.TransportWebAPI:
 					log_.Errorf("webapi transport unavailable: %v", err)
-					log_.Errorf("Export a session with: node scripts/webapi-spike/cdp-capture.mjs %s", cfg.Provider)
+					log_.Errorf("Export a session with: chimera auth login %s", cfg.Provider)
 					os.Exit(1)
 				default:
 					telemetry.ObserveTransportFallback(cfg.Provider, "webapi", "dom", "init_failed")

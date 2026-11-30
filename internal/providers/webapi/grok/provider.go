@@ -141,12 +141,17 @@ func (p *Provider) Init(_ *rod.Page, cfg *config.Config) error {
 			p.log.Infof("dumping raw grok frames to %s", path)
 		}
 	}
+	if from, to, err := p.client.ResolveMode(); err != nil {
+		p.log.Warnf("grok mode discovery failed, keeping %q: %v", from, err)
+	} else if from != to {
+		p.log.Warnf("grok mode %q is not available to this account (subscription tier); using %q", from, to)
+	}
 	remaining, err := p.client.RateLimits()
 	if err != nil {
 		return fmt.Errorf("grok web session rejected (re-export %s): %w", cfg.SessionPath(config.ProviderGrok), err)
 	}
 	p.cacheQuota(remaining)
-	p.log.Infof("grok session accepted, remainingQueries=%d", remaining)
+	p.log.Infof("grok session accepted, mode=%s remainingQueries=%d", p.client.modeID, remaining)
 	return nil
 }
 

@@ -70,6 +70,30 @@ of 7 browserless providers working while `chimera doctor` reported OK and the
 
 - `scripts/provider_assessment.py` covered 3 of 8 providers; it is now a thin
   wrapper that forwards to `chimera canary`.
+### Fixed
+- **Grok:** free accounts failed every turn with `403 Model is not found` —
+  grok.com now gates the `auto`, `expert` and `heavy` modes behind SuperGrok
+  tiers. The transport asks `/rest/modes` at startup and falls back to the
+  account's server default (`fast` on free) when the configured
+  `GROK_WEB_MODEL` is locked, logging the downgrade.
+- **GLM:** guest (visitor) sessions are now rejected at login and startup with
+  a clear message. chatglm.cn issues every visitor a refresh token before
+  sign-in; an early harvest stored one, which refreshed fine but now fails
+  every turn with `429 status 10061` since the site stopped serving guests.
+- **Gemini:** an expired Google session was reported healthy — `/app`
+  redirects a dead jar to the Google sign-in page, which carries its own
+  `SNlM0e` nonce, so every turn then failed with an opaque
+  `400 [["e",4,…]]`. The redirect now maps to `ErrSessionExpired` with the
+  re-login command.
+- **Gemini login:** `chimera auth login gemini` harvested the jar the moment
+  `__Secure-1PSID` appeared — midway through Google's sign-in redirects,
+  before `__Secure-1PSIDTS` / `SIDCC` are set — so a fresh login could store
+  a jar Google already treats as signed out. Auth specs can now name
+  companion cookies to wait for (bounded, 60 s).
+- Startup hint for a missing session pointed at a removed spike script; it
+  now says `chimera auth login <provider>`.
+- **ChatGPT:** answers no longer leak `<MemoryCite />` tags (accounts with
+  Memory on) or the private-use citation spans of web-search answers.
 
 ## [v0.5.0](https://github.com/NaMan6122/ChimerA/releases/tag/v0.5.0) — 2026-11-14
 

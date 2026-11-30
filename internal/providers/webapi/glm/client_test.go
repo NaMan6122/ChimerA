@@ -10,6 +10,7 @@ package glmweb
 
 import (
 	"crypto/md5"
+	"encoding/base64"
 	"fmt"
 	"os"
 	"slices"
@@ -276,5 +277,26 @@ func TestProviderEndToEnd(t *testing.T) {
 	}
 	if p.convs.Len() != 0 {
 		t.Fatalf("NewChat did not clear glm conversations: len=%d", p.convs.Len())
+	}
+}
+
+func TestIsGuestToken(t *testing.T) {
+	mk := func(payload string) string {
+		return "eyJhbGciOiJIUzI1NiJ9." + base64.RawURLEncoding.EncodeToString([]byte(payload)) + ".sig"
+	}
+	cases := []struct {
+		tok  string
+		want bool
+	}{
+		{mk(`{"uid":"u","is_guest":true,"type":"refresh"}`), true},
+		{mk(`{"uid":"u","is_guest":false,"type":"refresh"}`), false},
+		{mk(`{"uid":"u","type":"refresh"}`), false},
+		{"not-a-jwt", false},
+		{"a.!!!.c", false},
+	}
+	for _, c := range cases {
+		if got := isGuestToken(c.tok); got != c.want {
+			t.Errorf("isGuestToken(%q) = %v, want %v", c.tok, got, c.want)
+		}
 	}
 }
