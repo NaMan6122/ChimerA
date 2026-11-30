@@ -7,6 +7,15 @@ see [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md).
 
 ## [Unreleased]
 
+### Fixed
+- **Grok:** free accounts failed every turn with `403 Model is not found` —
+  grok.com now gates the `auto`, `expert` and `heavy` modes behind SuperGrok
+  tiers. The transport asks `/rest/modes` at startup and falls back to the
+  account's server default (`fast` on free) when the configured
+  `GROK_WEB_MODEL` is locked, logging the downgrade.
+- **ChatGPT:** answers no longer leak `<MemoryCite />` tags (accounts with
+  Memory on) or the private-use citation spans of web-search answers.
+
 ## [v0.5.0](https://github.com/NaMan6122/ChimerA/releases/tag/v0.5.0) — 2026-11-14
 
 One gateway, every subscription — browserless. `PROVIDER=all` now serves every
