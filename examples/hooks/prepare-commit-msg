@@ -1,0 +1,48 @@
+#!/bin/sh
+# prepare-commit-msg — draft the commit message from the staged diff with
+# Chimera. Install:  cp examples/hooks/prepare-commit-msg .git/hooks/ && chmod +x $_
+#
+# Fails open, always: no client, no gateway, a slow provider, an empty answer —
+# the commit proceeds with the message file untouched. It only drafts for a
+# plain `git commit` (not -m, --amend, merges or squashes), and the draft lands
+# in your editor for you to keep, edit or delete.
+#
+# env: CHIMERA_HOOKS=0 disables · CHIMERA_HOOK_TIMEOUT (default 20s)
+#      CHIMERA_HOOK_MODEL (e.g. chimera-deepseek) · CHIMERA_HOOK_MAX_BYTES (60000)
+#      plus the client's own CHIMERA_BASE_URL / CHIMERA_TOKEN.
+msgfile=$1 source=${2:-}
+
+case $source in "" | template) ;; *) exit 0 ;; esac
+[ "${CHIMERA_HOOKS:-1}" = 0 ] && exit 0
+
+ask() {
+  if command -v chimera-ask >/dev/null 2>&1; then chimera-ask "$@"
+  elif command -v chimera >/dev/null 2>&1; then chimera ask "$@"
+  else return 3; fi
+}
+
+diff=$(git diff --cached --no-color --no-ext-diff --stat --patch 2>/dev/null |
+  head -c "${CHIMERA_HOOK_MAX_BYTES:-60000}")
+[ -n "$diff" ] || exit 0
+
+set -- --no-stream --timeout "${CHIMERA_HOOK_TIMEOUT:-20s}"
+[ -n "${CHIMERA_HOOK_MODEL:-}" ] && set -- "$@" -m "$CHIMERA_HOOK_MODEL"
+
+draft=$(printf '%s\n' "$diff" | ask "$@" \
+  "Write a git commit message for the staged diff above. Conventional style:
+a subject line of at most 72 characters in the imperative mood, a blank line,
+then a short body explaining what changed and why, wrapped at 72 columns.
+Output only the message: no code fences, no preamble." 2>/dev/null) || exit 0
+
+# Models like to fence their output anyway; drop fence lines.
+draft=$(printf '%s\n' "$draft" | sed '/^[[:space:]]*```/d')
+[ -n "$(printf '%s' "$draft" | tr -d '[:space:]')" ] || exit 0
+
+tmp="$msgfile.chimera.$$"
+{
+  printf '%s\n' "$draft"
+  printf '# (drafted by chimera ask from the staged diff — edit freely)\n'
+  cat "$msgfile"
+} >"$tmp" 2>/dev/null && mv "$tmp" "$msgfile" 2>/dev/null
+rm -f "$tmp" 2>/dev/null
+exit 0

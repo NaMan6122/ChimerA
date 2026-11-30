@@ -51,7 +51,7 @@ fi
 exec go run ./cmd/chimera auth login "$TARGET"
 
 # After a successful login:
-#   • confirm the session:  python3 scripts/provider_assessment.py
+#   • confirm the session:  chimera canary <name>   (one real turn, classified)
 #   • start the gateway:    TRANSPORT=webapi PROVIDER=<name> ./chimera
 #
 # If the login reports a stale profile, re-run with:

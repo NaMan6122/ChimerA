@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -460,8 +461,27 @@ func (c *Client) Send(model, conversationID, parentMessageID, prompt string) (*S
 	} else {
 		res.Content = delta.String()
 	}
+	res.Content = stripWebMarkup(res.Content)
 	res.Duration = time.Since(start)
 	return res, nil
+}
+
+// Inline annotations the chatgpt.com renderer consumes but an API client must
+// never see: memory citations (`<MemoryCite />`, emitted when the account has
+// Memory on) and the private-use-area citation spans web-search answers carry
+// (U+E200 … U+E201, fields separated by U+E202). Both are UI hooks, not text.
+var (
+	memoryCiteRe = regexp.MustCompile(`[ \t]*<MemoryCite\b[^>]*/>`)
+	puaCiteRe    = regexp.MustCompile("\ue200[^\ue201]*\ue201")
+)
+
+func stripWebMarkup(s string) string {
+	if !strings.Contains(s, "<MemoryCite") && !strings.ContainsRune(s, '\ue200') {
+		return s
+	}
+	s = memoryCiteRe.ReplaceAllString(s, "")
+	s = puaCiteRe.ReplaceAllString(s, "")
+	return strings.TrimRight(s, " \t")
 }
 
 func snippet(b []byte) string {

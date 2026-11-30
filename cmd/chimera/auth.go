@@ -27,7 +27,7 @@ Commands:
   verify   Open the browser so a one-time human check (captcha) can be cleared,
            then re-export the session with the cookie it mints
   all      Log in to every provider in sequence (recommended)
-  check    Verify every stored session against its provider
+  check    List every stored session (offline; for a live turn: chimera canary)
   import   Validate and install an exported session file
   status   Show the stored session's validity and expiry
 
@@ -75,6 +75,13 @@ type authSpec struct {
 	// matched cookie's raw Value is stored as AccessToken instead (e.g. GLM's
 	// chatglm_refresh_token).
 	Marker string
+	// Companions are cookies that must ALSO be present before the jar is
+	// harvested. Google sets __Secure-1PSID midway through the sign-in redirect
+	// chain and __Secure-1PSIDTS / SIDCC only on the final hops; harvesting on
+	// the first cookie alone stored a jar Google answers with a ServiceLogin
+	// redirect (measured 2026-12). Waited for up to companionWait, then the
+	// harvest proceeds with a warning rather than failing a good login.
+	Companions []string
 	// LoginURL optionally overrides cfg.ProviderURL() for the login browser
 	// (e.g. Kimi's web API credential lives on KimiWebURL https://www.kimi.ai,
 	// whereas KimiURL stays https://www.kimi.com for the DOM transport).
@@ -117,6 +124,7 @@ var authSpecs = map[string]authSpec{
 		CookieName: "__Secure-1PSID",
 		CookieHost: "google",
 		Marker:     "cookie-session",
+		Companions: []string{"__Secure-1PSIDTS", "SIDCC"},
 	},
 	config.ProviderGrok: {
 		// Cookie custody (internal spec 014): the sso JWT is the session. The
@@ -366,6 +374,19 @@ func authLogin(cfg *config.Config, args []string) {
 		os.Exit(1)
 	}
 
+	if len(spec.Companions) > 0 {
+		waitForCompanions(func() ([]string, error) {
+			cs, err := page.Cookies([]string{loginURL})
+			names := make([]string, 0, len(cs))
+			for _, c := range cs {
+				if c.Value != "" {
+					names = append(names, c.Name)
+				}
+			}
+			return names, err
+		}, spec.Companions, companionWait, 2*time.Second)
+	}
+
 	cookies, err := page.Cookies([]string{loginURL})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "read cookies:", err)
@@ -408,6 +429,46 @@ func authLogin(cfg *config.Config, args []string) {
 		time.Sleep(*hold)
 	}
 	verifySession(cfg)
+}
+
+// companionWait bounds how long a login waits for Companions after the
+// session cookie appears.
+const companionWait = 60 * time.Second
+
+// waitForCompanions polls list until every name in want is present or limit
+// elapses; it reports what was still missing (nil when complete).
+func waitForCompanions(list func() ([]string, error), want []string, limit, every time.Duration) []string {
+	deadline := time.Now().Add(limit)
+	announced := false
+	for {
+		var missing []string
+		if names, err := list(); err == nil {
+			have := make(map[string]bool, len(names))
+			for _, n := range names {
+				have[n] = true
+			}
+			for _, w := range want {
+				if !have[w] {
+					missing = append(missing, w)
+				}
+			}
+		} else {
+			missing = want
+		}
+		if len(missing) == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			fmt.Fprintf(os.Stderr, "warning: still missing %s after %s — storing the jar anyway; if turns fail, re-run and let the page finish loading\n",
+				strings.Join(missing, ", "), limit)
+			return missing
+		}
+		if !announced {
+			fmt.Printf("Session cookie seen; waiting for sign-in to finish (%s)...\n", strings.Join(missing, ", "))
+			announced = true
+		}
+		time.Sleep(every)
+	}
 }
 
 // browserAvailable reports whether a Chromium rod can drive exists. Login needs a
@@ -743,9 +804,9 @@ func cookieMatches(spec authSpec, name string) bool {
 	return rest == "" || strings.HasPrefix(rest, ".")
 }
 
-// authCheckAll verifies every stored session without opening a browser, using the
-// same credential probe the assessment script uses: the STORED BEARER (or cookie
-// jar) is what decides liveness, not a 200 from an unauthenticated endpoint.
+// authCheckAll lists every stored session without opening a browser or touching
+// the network: presence, cookie count and file age. Liveness is `chimera
+// canary`'s job — only a real turn proves a session works.
 func authCheckAll(cfg *config.Config) {
 	providers := authProviderNames()
 	fmt.Printf("Checking %d stored sessions (no browser).\n\n", len(providers))
@@ -770,10 +831,11 @@ func authCheckAll(cfg *config.Config) {
 	if bad > 0 {
 		fmt.Printf("\n%d provider(s) have no stored session. Run: chimera auth all\n", bad)
 	}
-	// The live probe is delegated to scripts/provider_assessment.py, which tests
-	// the credential end to end; duplicating it here would give two answers.
-	fmt.Println("\nFor a live credential check, run:")
-	fmt.Println("  python3 scripts/provider_assessment.py")
+	// The live probe is `chimera canary`, which sends a real turn through each
+	// transport and classifies the outcome; duplicating it here would give two
+	// answers. (scripts/provider_assessment.py now just forwards to it.)
+	fmt.Println("\nFor a live check (one real turn per provider, classified), run:")
+	fmt.Println("  chimera canary")
 }
 
 // devtoolsPort returns the CDP port of the provider's running browser, read from

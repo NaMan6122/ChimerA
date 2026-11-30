@@ -94,7 +94,7 @@ func (c *Client) RefreshAccessToken() (*RefreshResult, error) {
 		return nil, fmt.Errorf("no auth endpoint configured")
 	}
 	if c.cookies["refresh_token"] == "" {
-		return nil, fmt.Errorf("session has no refresh_token cookie; re-export it with `chimera auth login qwen`")
+		return nil, fmt.Errorf("%w: session has no refresh_token cookie; re-export it with `chimera auth login qwen`", webapi.ErrSessionExpired)
 	}
 
 	names := make([]string, 0, len(c.cookies))
@@ -130,7 +130,12 @@ func (c *Client) RefreshAccessToken() (*RefreshResult, error) {
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != 200 {
-		return nil, &HTTPError{Status: resp.StatusCode, Body: snippet(raw)}
+		he := &HTTPError{Status: resp.StatusCode, Body: snippet(raw)}
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			// The refresh_token cookie itself was refused: nothing left to mint from.
+			return nil, fmt.Errorf("%w: refresh rejected: %w", webapi.ErrSessionExpired, he)
+		}
+		return nil, he
 	}
 
 	var doc struct {

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/chimera/chimera/internal/api"
+	"github.com/chimera/chimera/internal/ask"
 	"github.com/chimera/chimera/internal/browser"
 	"github.com/chimera/chimera/internal/config"
 	"github.com/chimera/chimera/internal/logging"
@@ -49,6 +51,16 @@ var log_ = logging.New("main", "./logs", "debug", true)
 var version = "dev"
 
 func main() {
+	// `chimera ask ...` is the one-shot client (same code as the standalone,
+	// stdlib-only chimera-ask binary). A `chimera-ask` symlink to this binary
+	// dispatches the same way.
+	if filepath.Base(os.Args[0]) == "chimera-ask" {
+		os.Exit(ask.Main("chimera-ask", version, os.Args[1:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "ask" {
+		os.Exit(ask.Main("chimera ask", version, os.Args[2:]))
+	}
+
 	// `chimera auth ...` manages storage-state sessions; it is not the server.
 	if len(os.Args) > 1 && os.Args[1] == "auth" {
 		runAuth(os.Args[2:])
@@ -80,6 +92,13 @@ func main() {
 	// `chimera smoke` proves the chain end to end: health, models, one answer.
 	if len(os.Args) > 1 && os.Args[1] == "smoke" {
 		runSmoke(os.Args[2:])
+		return
+	}
+
+	// `chimera canary` drives each provider in-process for one real turn and
+	// classifies the outcome; no gateway needed.
+	if len(os.Args) > 1 && os.Args[1] == "canary" {
+		runCanary(os.Args[2:])
 		return
 	}
 
@@ -119,11 +138,13 @@ func main() {
 		fmt.Fprintln(os.Stderr, "  setup:    chimera init                  (machine-wide settings, once)")
 		fmt.Fprintln(os.Stderr, "            chimera config                (what it resolved, and why)")
 		fmt.Fprintln(os.Stderr, "            chimera smoke                 (health, models, one real answer)")
+		fmt.Fprintln(os.Stderr, "            chimera canary [provider|all] (one real turn per provider, classified)")
+		fmt.Fprintln(os.Stderr, "  client:   chimera ask \"<prompt>\"         (one turn; pipe context on stdin; -s NAME continues)")
 		fmt.Fprintln(os.Stderr, "  backends: chimera up [provider|all]     (first free port in 8000-8011)")
 		fmt.Fprintln(os.Stderr, "            chimera-kimi, chimera-gpt, …  (same thing, one word)")
 		fmt.Fprintln(os.Stderr, "  auth:     chimera auth login|status|check")
 		fmt.Fprintln(os.Stderr, "  sessions: chimera sessions list|show|export")
-		fmt.Fprintln(os.Stderr, "  doctor:   chimera doctor [--probe]            (local install health check)")
+		fmt.Fprintln(os.Stderr, "  doctor:   chimera doctor [--probe]            (local install health check; --probe makes real turns)")
 		fmt.Fprintln(os.Stderr, "  harness:  chimera-spin \"<task>\"          (separate binary, needs a running gateway)")
 		os.Exit(2)
 	}
@@ -186,6 +207,9 @@ func main() {
 		log.Fatalf("cannot listen on %s: %v\n  Another Chimera is probably running: pgrep -fl 'chimera$'", addr, err)
 	}
 	defer ln.Close()
+	if warn := api.ExposureWarning(cfg.APIHost, cfg.APIKeys); warn != "" {
+		log_.Warnf("%s", warn)
+	}
 
 	// ── Browser launch: single vs pooled (single Chromium with page-per-provider) ──
 	var (
@@ -244,7 +268,7 @@ func main() {
 					}
 				case cfg.Transport == config.TransportWebAPI:
 					log_.Errorf("webapi transport unavailable: %v", err)
-					log_.Errorf("Export a session with: node scripts/webapi-spike/cdp-capture.mjs %s", cfg.Provider)
+					log_.Errorf("Export a session with: chimera auth login %s", cfg.Provider)
 					os.Exit(1)
 				default:
 					telemetry.ObserveTransportFallback(cfg.Provider, "webapi", "dom", "init_failed")
@@ -434,7 +458,7 @@ func runMCP(cfg *config.Config) {
 					log_.Infof("Provider %q ready (model=%s, transport=webapi)", web.Name(), web.ModelID())
 				case cfg.Transport == config.TransportWebAPI:
 					log_.Errorf("webapi transport unavailable: %v", err)
-					log_.Errorf("Export a session with: node scripts/webapi-spike/cdp-capture.mjs %s", cfg.Provider)
+					log_.Errorf("Export a session with: chimera auth login %s", cfg.Provider)
 					os.Exit(1)
 				default:
 					telemetry.ObserveTransportFallback(cfg.Provider, "webapi", "dom", "init_failed")

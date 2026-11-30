@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 #
-# build.sh — build and install Chimera's two independent programs.
+# build.sh — build and install Chimera's gateway and its clients.
 #
 #   ./build.sh                build + install everything
 #   ./build.sh spin           headless harness only (no backend needed to build)
 #   ./build.sh chat           interactive TUI only
+#   ./build.sh ask            one-shot pipe client only (stdlib-only, ~6 MB)
 #   ./build.sh gateway        the gateway only
 #   ./build.sh spin --no-install
 #   ./build.sh --prefix=/opt spin
 #
-# The harness has no compile-time or runtime dependency on the gateway: it is
-# stdlib-only and talks to any OpenAI-compatible endpoint. They ship together
+# The harness and chimera-ask have no compile-time or runtime dependency on the
+# gateway: both are stdlib-only and talk to it over HTTP. They ship together
 # here only because they live in one repository.
 #
 # Install layout (same shape as anv): a versioned directory plus a stable
@@ -26,11 +27,11 @@ TARGET=all
 
 for arg in "$@"; do
     case "$arg" in
-        all|gateway|spin|chat) TARGET="$arg" ;;
+        all|gateway|spin|chat|ask) TARGET="$arg" ;;
         --no-install)     INSTALL=0 ;;
         --prefix=*)       PREFIX="${arg#*=}" ;;
-        -h|--help)        sed -n '3,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
-        *)                echo "unknown argument: $arg (expected: all|gateway|spin)" >&2; exit 2 ;;
+        -h|--help)        sed -n '3,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *)                echo "unknown argument: $arg (expected: all|gateway|spin|chat|ask)" >&2; exit 2 ;;
     esac
 done
 
@@ -55,10 +56,12 @@ case "$TARGET" in
         build chimera ./cmd/chimera
         build chimera-spin ./cmd/chimera-spin
         build chimera-chat ./cmd/chimera-chat
+        build chimera-ask ./cmd/chimera-ask
         ;;
     gateway) build chimera ./cmd/chimera ;;
     spin)    build chimera-spin ./cmd/chimera-spin ;;
     chat)    build chimera-chat ./cmd/chimera-chat ;;
+    ask)     build chimera-ask ./cmd/chimera-ask ;;
 esac
 
 if [ "$INSTALL" -eq 0 ]; then
@@ -93,3 +96,4 @@ for name in "${BUILT[@]}"; do "$BIN/$name" -version; done
 echo
 echo "The harness is a client: point it at any running gateway."
 echo "    chimera-spin -base-url http://host:8000/v1 \"<task>\""
+echo "    git diff | chimera-ask \"review this\"      (or: chimera ask …)"

@@ -1,0 +1,57 @@
+#!/bin/sh
+# pre-push — an advisory code review of what is about to be pushed, by Chimera.
+# Install:  cp examples/hooks/pre-push .git/hooks/ && chmod +x $_
+#
+# Never blocks by default: the review is printed and the push goes ahead. A
+# missing client, a gateway that is down, or a timeout are all silent passes.
+# Each branch gets its own named session (stateful upstream), so the reviewer
+# remembers what it said on the previous push of that branch.
+#
+# env: CHIMERA_HOOKS=0 disables · CHIMERA_PREPUSH_TIMEOUT (default 90s)
+#      CHIMERA_PREPUSH_STRICT=1 blocks the push when the verdict is CONCERNS
+#      CHIMERA_HOOK_MODEL · CHIMERA_HOOK_MAX_BYTES (default 120000)
+#      plus the client's own CHIMERA_BASE_URL / CHIMERA_TOKEN.
+remote=${1:-origin}
+[ "${CHIMERA_HOOKS:-1}" = 0 ] && { cat >/dev/null; exit 0; }
+
+ask() {
+  if command -v chimera-ask >/dev/null 2>&1; then chimera-ask "$@"
+  elif command -v chimera >/dev/null 2>&1; then chimera ask "$@"
+  else return 3; fi
+}
+
+zero=0000000000000000000000000000000000000000
+status=0
+# stdin: <local ref> <local sha> <remote ref> <remote sha>, one line per ref.
+while read -r lref lsha rref rsha; do
+  case $lsha in "$zero" | "") continue ;; esac # deleting a ref: nothing to review
+  if [ "$rsha" = "$zero" ]; then
+    # New branch: review what it adds on top of the remote's default branch.
+    rsha=$(git merge-base "$lsha" "refs/remotes/$remote/HEAD" 2>/dev/null) || continue
+  fi
+  diff=$(git diff --no-color --no-ext-diff --stat --patch "$rsha" "$lsha" 2>/dev/null |
+    head -c "${CHIMERA_HOOK_MAX_BYTES:-120000}")
+  [ -n "$diff" ] || continue
+
+  branch=${lref#refs/heads/}
+  repo=$(basename "$(git rev-parse --show-toplevel 2>/dev/null)")
+  set -- --no-stream --timeout "${CHIMERA_PREPUSH_TIMEOUT:-90s}" -s "pre-push-$repo-$branch"
+  [ -n "${CHIMERA_HOOK_MODEL:-}" ] && set -- "$@" -m "$CHIMERA_HOOK_MODEL"
+
+  review=$(printf '%s\n' "$diff" | ask "$@" \
+    "Review the diff above (being pushed to $rref) like a careful senior
+engineer: correctness bugs, security problems, missing tests, risky changes.
+Be brief: at most 10 bullet points, most important first, no praise. Start
+your reply with exactly one line: 'VERDICT: OK' or 'VERDICT: CONCERNS'." 2>/dev/null) || continue
+
+  {
+    printf '\n── chimera review: %s → %s ──\n' "$branch" "$rref"
+    printf '%s\n\n' "$review"
+  } >&2
+  if [ "${CHIMERA_PREPUSH_STRICT:-0}" = 1 ] &&
+    printf '%s\n' "$review" | head -n 3 | grep -q 'VERDICT: CONCERNS'; then
+    printf 'pre-push: blocked by CHIMERA_PREPUSH_STRICT=1 (push with --no-verify to override)\n' >&2
+    status=1
+  fi
+done
+exit "$status"

@@ -75,9 +75,12 @@ cmd/chimera/                  the gateway binary
   main.go                     config.Load, transport selection, http.Server, MCP mode
   up.go                       `chimera up [provider|all]` + argv[0] dispatch (chimera-kimi)
   auth.go                     `chimera auth login|status|check|import|verify` (session harvest)
-  doctor.go                   `chimera doctor` local install health check
+  doctor.go                   `chimera doctor` local install health check (--probe: canary turn)
+  canary.go                   `chimera canary` one real turn per provider, classified; --interval metrics
 cmd/chimera-spin/             headless harness (stdlib-only HTTP client)
 cmd/chimera-chat/             TUI harness (bubbletea)
+internal/canary/              Classify (error → closed class vocabulary, shared with the
+                              gateway error path) + Probe/Run (in-process real turn)
 internal/api/server.go        chi router, auth, rate limit, quota, SSE, delta routing,
                               tool-call parsing, metering + transcript recording
 internal/providers/

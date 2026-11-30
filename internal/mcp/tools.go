@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/chimera/chimera/internal/canary"
 	"github.com/chimera/chimera/internal/config"
 	"github.com/chimera/chimera/internal/logging"
 	"github.com/chimera/chimera/internal/meter"
@@ -255,11 +256,12 @@ func (s *server) toolChat(args json.RawMessage) (string, bool, *RPCError) {
 	mu.Unlock()
 	telemetry.ObserveResponseDuration(name, false, time.Since(sendStart))
 	if err != nil {
-		s.log.Errorf("MCP chat via %s failed: %v", name, err)
-		telemetry.ObserveProviderError(name, "send_error")
+		class := canary.Classify(err)
+		s.log.Errorf("MCP chat via %s failed (%s): %v", name, class, err)
+		telemetry.ObserveProviderError(name, string(class))
 		telemetry.ObserveChatRequest(name, model, "500")
 		s.record(name, model, len(a.Message), 0, time.Since(sendStart), 500)
-		return fmt.Sprintf("provider error: %v", err), true, nil
+		return canary.Describe(name, err), true, nil
 	}
 
 	telemetry.RecordSuccess(name)

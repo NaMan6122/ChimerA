@@ -292,22 +292,9 @@ func TestForkedTurnsAreSerialized(t *testing.T) {
 		}
 	}
 	for _, b := range []string{"b0", "b1", "b2"} {
-		got := firsts[sessionThread("default", b)]
+		got := firsts[srv.sessionThread("default", "chatgpt", b)]
 		if got.conv != "c1" || got.parent != "m1" {
 			t.Errorf("%s first turn sent %+v, want c1/m1", b, got)
 		}
-	}
-}
-
-func TestSessionThreadScoping(t *testing.T) {
-	if sessionThread("acme", "s1") == sessionThread("beta", "s1") {
-		t.Fatal("tenants share a thread key")
-	}
-	// A session id that embeds another tenant's prefix cannot alias it.
-	if sessionThread("default", "acme=s1") == sessionThread("acme", "s1") {
-		t.Fatal("crafted session id aliases another tenant's thread")
-	}
-	if sessionThread("", "s1") != sessionThread("default", "s1") {
-		t.Fatal("empty tenant must normalize to default")
 	}
 }

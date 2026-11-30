@@ -1,0 +1,133 @@
+# Chimera relay — GitHub composite action.
+#
+# Sends one message to a Chimera gateway that runs on YOUR always-on machine
+# and holds the vendor sessions; the runner reaches it over an authenticated
+# tunnel and only ever holds a revocable bearer token. Every step in a job
+# continues ONE upstream conversation by default, so later steps send only
+# what is new. Setup, security model and examples: docs/CI.md.
+#
+#   - uses: NaMan6122/ChimerA@<release tag or commit SHA>
+#     with:
+#       base-url: ${{ secrets.CHIMERA_URL }}
+#       token: ${{ secrets.CHIMERA_TOKEN }}
+#       model: chimera-deepseek
+#       prompt: Summarize the attached diff.
+#       files: ${{ runner.temp }}/pr.diff
+#
+# Implementation: scripts/ci/chimera-ask.sh (bash + curl + jq, all present on
+# GitHub-hosted runners). Inputs reach the script through env only — never
+# interpolated into shell — so prompt text cannot inject commands.
+name: Chimera relay chat
+description: Ask a self-hosted Chimera gateway (your ChatGPT/DeepSeek/Kimi/… subscription) from CI, continuing one upstream conversation per job.
+author: NaMan6122
+branding:
+  icon: message-circle
+  color: purple
+
+inputs:
+  base-url:
+    description: Gateway base URL reachable from the runner, e.g. https://chimera.your-tailnet.ts.net/v1 (/v1 is appended when missing).
+    required: true
+  token:
+    description: Bearer token for the relay — one API_TOKENS entry, stored as a secret. Never a vendor cookie.
+    required: true
+  model:
+    description: chimera-* model id (chimera-deepseek, chimera-chatgpt, …). Empty uses the gateway's default provider.
+    required: false
+    default: ""
+  prompt:
+    description: The message to send. Use this or prompt-file.
+    required: false
+    default: ""
+  prompt-file:
+    description: Path to a file holding the message. Use this or prompt.
+    required: false
+    default: ""
+  system:
+    description: System prompt, sent only on the first turn of the session (the conversation keeps it upstream).
+    required: false
+    default: ""
+  session:
+    description: X-Session-Id to continue. Default gha-<run_id>-<run_attempt>-<job>, so all steps of a job share one conversation. Set it explicitly for matrix jobs (legs share a job id) or to share a conversation across jobs.
+    required: false
+    default: ""
+  files:
+    description: Newline-separated paths or globs whose contents are attached as context (binary files are skipped).
+    required: false
+    default: ""
+  context:
+    description: Free text attached as context (e.g. a previous step's output passed via env, never interpolated into a script).
+    required: false
+    default: ""
+  max-chars:
+    description: Cap on the message size in bytes; attached context is truncated (with a marker and a warning) to fit.
+    required: false
+    default: "200000"
+  output-file:
+    description: Also write the response text to this path. A file under runner.temp is always written and exposed as response-file.
+    required: false
+    default: ""
+  timeout:
+    description: Seconds to wait for the whole turn.
+    required: false
+    default: "300"
+  retries:
+    description: Retries for requests that provably never reached a provider (connect failure, 502/503, gateway rate limit, provider busy). Delivered turns are never re-sent.
+    required: false
+    default: "2"
+  headers:
+    description: >-
+      Extra request headers, one "Name: value" per line, e.g. a Cloudflare
+      Access service token (CF-Access-Client-Id / CF-Access-Client-Secret).
+      Values are masked.
+    required: false
+    default: ""
+  allow-http:
+    description: Permit plain http:// to a host that is neither loopback nor a Tailscale address. Leave false unless the network itself is encrypted.
+    required: false
+    default: "false"
+  fail-on-error:
+    description: When "false", a failed turn sets the error output and the step succeeds (for advisory steps that must not block a merge).
+    required: false
+    default: "true"
+
+outputs:
+  response:
+    description: The assistant's reply (truncated at ~900 kB; response-file always holds all of it). Model output is untrusted — pass it to scripts via env or a file, never by expression interpolation inside run.
+    value: ${{ steps.ask.outputs.response }}
+  response-file:
+    description: Path of a file holding the full reply.
+    value: ${{ steps.ask.outputs.response-file }}
+  session-id:
+    description: The X-Session-Id used — pass it to a later job's session input to continue the same conversation.
+    value: ${{ steps.ask.outputs.session-id }}
+  turn:
+    description: 1 for the session's first turn on this runner, then 2, 3, …
+    value: ${{ steps.ask.outputs.turn }}
+  error:
+    description: Failure message, empty on success (useful with fail-on-error false).
+    value: ${{ steps.ask.outputs.error }}
+
+runs:
+  using: composite
+  steps:
+    - id: ask
+      shell: bash
+      env:
+        CHIMERA_BASE_URL: ${{ inputs.base-url }}
+        CHIMERA_TOKEN: ${{ inputs.token }}
+        CHIMERA_MODEL: ${{ inputs.model }}
+        CHIMERA_PROMPT: ${{ inputs.prompt }}
+        CHIMERA_PROMPT_FILE: ${{ inputs.prompt-file }}
+        CHIMERA_SYSTEM: ${{ inputs.system }}
+        CHIMERA_SESSION: ${{ inputs.session }}
+        CHIMERA_FILES: ${{ inputs.files }}
+        CHIMERA_CONTEXT: ${{ inputs.context }}
+        CHIMERA_MAX_CHARS: ${{ inputs.max-chars }}
+        CHIMERA_OUTPUT_FILE: ${{ inputs.output-file }}
+        CHIMERA_TIMEOUT: ${{ inputs.timeout }}
+        CHIMERA_RETRIES: ${{ inputs.retries }}
+        CHIMERA_HEADERS: ${{ inputs.headers }}
+        CHIMERA_ALLOW_HTTP: ${{ inputs.allow-http }}
+        CHIMERA_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/ci/chimera-ask.sh"

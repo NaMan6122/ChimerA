@@ -11,7 +11,7 @@ machine it runs on.
 Go 1.25  ·  ~21 MB static binary  ·  MIT  ·  self-host free, managed single-tenant
 ```
 
-> **Users** — [Install](#install) · [The native harness](#the-native-harness-context-lives-at-the-provider) · [API](docs/API.md) · [Chat UIs](docs/CHAT-UI.md) · [Harness internals](docs/SPIN.md) · [Changelog](CHANGELOG.md)
+> **Users** — [Install](#install) · [The native harness](#the-native-harness-context-lives-at-the-provider) · [API](docs/API.md) · [Chat UIs](docs/CHAT-UI.md) · [CI & automations](docs/CI.md) · [Harness internals](docs/SPIN.md) · [Changelog](CHANGELOG.md)
 >
 > **Operators** — [Architecture](docs/ARCHITECTURE.md) · [Providers](docs/PROVIDERS.md) · [Observability](docs/OBSERVABILITY.md) · [Metering](docs/METERING.md) · [Distribution](docs/DISTRIBUTION.md)
 >
@@ -85,8 +85,9 @@ tenant costs **24 MB** instead of **1.1 GB**.
 
 ## Install
 
-Prebuilt binaries, three per archive (`chimera` gateway, `chimera-spin`
-harness, `chimera-chat` TUI) — macOS and Linux, amd64 and arm64:
+Prebuilt binaries, four per archive (`chimera` gateway, `chimera-spin`
+harness, `chimera-chat` TUI, `chimera-ask` one-shot client) — macOS and
+Linux, amd64 and arm64:
 
 ```bash
 # curl — installs to ~/.local/bin, sha256-verified against the release
@@ -172,9 +173,21 @@ use `chimera up kimi`, or the one-word form `chimera-kimi` (also
 discovers every one of them automatically.
 
 Serves in seconds, ~24 MB each, no browser process. Sessions expire after days
-to weeks; `chimera auth status` tells you when. `chimera doctor` checks the
-whole install — session files, gateway ports, disk, `.env` keys — in one
-command, never printing a secret.
+to weeks — and a session file that is present, parseable, and "valid for 74
+days" can still be dead server-side. `chimera doctor` checks the whole install
+— session files, gateway ports, disk, `.env` keys — in one command, never
+printing a secret; offline it can only say a session is *present, liveness
+unverified*. `chimera canary` is the proof: one real turn per provider,
+classified.
+
+| Command | What it does |
+|---|---|
+| `chimera auth login <provider>` | log in once in a browser, store the session |
+| `chimera up [provider\|all]` | start backends on the first free ports in 8000–8011 |
+| `chimera smoke` | health → models → one real answer, through a running gateway |
+| `chimera canary [provider\|all] [--json] [--continuity] [--interval 15m]` | one real minimal turn per provider, in-process (no gateway): `ok`, `session_expired`, `protocol_drift`, `entitlement`, `waf_challenge`, `rate_limited`, `unreachable`, `no_session`; exit 1 if any fail; `--interval` loops and serves Prometheus metrics |
+| `chimera doctor [--probe]` | local install check; `--probe` adds the canary turn per session |
+| `chimera config` | what this binary resolved, and why |
 
 ### 2. Headful — the real browser, harder to detect
 
@@ -220,6 +233,71 @@ opencode, your own agent loop — keeps working.
 
 ---
 
+## Lightweight clients
+
+The stateful API is most useful where an SDK is overkill: shell pipes, git
+hooks, cron, a minimal container. Three clients, smallest last — all send
+**only the new message**, because `X-Session-Id` keeps the conversation
+upstream.
+
+**`chimera ask` / `chimera-ask`** — one turn, pipe-friendly. Piped stdin is
+attached as context ahead of the prompt; the answer goes to stdout, errors to
+stderr. With no `--base-url` it discovers a gateway on `localhost:8000-8011`
+(via the open `GET /`, so discovery never spends the rate-limit token the turn
+needs).
+
+```bash
+git diff | chimera ask "review this"
+chimera ask -s review-42 "and the tests?"       # same upstream conversation, any later run
+chimera ask -c "shorter, please"                # follow up whatever you asked last
+chimera ask -m deepseek --new -s review-42 "start over"
+chimera ask --sessions                          # NAME TURNS LAST-USED MODEL GATEWAY ID
+CHIMERA_BASE_URL=http://gw:8000/v1 CHIMERA_TOKEN=… chimera-ask "hi"
+```
+
+`--stream` is on when stdout is a terminal; `--json` prints the raw response
+(NDJSON chunks with `--stream`); `--timeout 20s` bounds a hook. Exit codes are
+for scripts: `0` ok · `1` provider/gateway error · `2` usage · `3` no gateway
+reachable. A provider that fails after the gateway has committed `200` and the
+SSE headers is still exit `1` — its in-stream error is never printed as the
+answer. Named sessions live in `~/.local/state/chimera/ask-sessions.json`
+(ids only; `CHIMERA_ASK_STATE` moves it); they last as long as the gateway
+remembers the conversation.
+
+`chimera ask` is the gateway binary's subcommand; `chimera-ask` is the same
+code as its own stdlib-only binary — ~6 MB static, against the gateway's
+~22 MB with its Chromium driver and SQLite — for images and runners that only
+need to ask. Take it from any release archive, or:
+
+```bash
+CGO_ENABLED=0 GOOS=linux go build -ldflags "-s -w" -o chimera-ask ./cmd/chimera-ask
+# Dockerfile:  COPY chimera-ask /usr/local/bin/   (static: fine on distroless)
+```
+
+**`scripts/chimera.sh`** — one POSIX `sh` file, needs only `curl` (`jq` if
+present, else a sed/awk fallback). Same prompt/stdin/`-s`/`-m`/env/exit-code
+core, for machines where you can't install anything:
+
+```bash
+curl -fsSLo chimera.sh https://raw.githubusercontent.com/NaMan6122/ChimerA/main/scripts/chimera.sh
+git diff | sh chimera.sh -s pr-7 "review this"
+```
+
+**Git hooks** — [`examples/hooks/`](examples/hooks/):
+`prepare-commit-msg` drafts the commit message from the staged diff into your
+editor, and `pre-push` prints an advisory review (one remembered reviewer
+conversation per branch). Both **fail open**: no client, a gateway that is
+down, or a slow provider leaves the commit or push exactly as it was.
+
+```bash
+cp examples/hooks/prepare-commit-msg examples/hooks/pre-push .git/hooks/
+chmod +x .git/hooks/prepare-commit-msg .git/hooks/pre-push
+# knobs: CHIMERA_HOOKS=0 (off) · CHIMERA_HOOK_MODEL · CHIMERA_HOOK_TIMEOUT=20s
+#        CHIMERA_PREPUSH_STRICT=1 (block when the verdict is CONCERNS)
+```
+
+---
+
 ## What you get
 
 - **One endpoint, eight subscriptions.** `PROVIDER=all` routes every provider
@@ -243,6 +321,12 @@ opencode, your own agent loop — keeps working.
 - **Agent-native.** As the model: swap the base URL. As a tool: escalate hard
   reasoning steps through MCP `chat`,
   or let several subscriptions vote behind one call.
+- **Usable from CI without putting cookies in CI.** The gateway on your
+  always-on machine is the relay; runners reach it over Tailscale or a
+  Cloudflare Tunnel holding only a revocable per-repo token. A composite
+  action (`uses: NaMan6122/ChimerA@<ref>`) continues one upstream
+  conversation per job, so step 2 sends a sentence, not the diff again.
+  Sessions are isolated per tenant. [`docs/CI.md`](docs/CI.md).
 
 ---
 
