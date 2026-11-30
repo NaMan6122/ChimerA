@@ -26,13 +26,13 @@ func LoadSession(path string) (*Session, error) {
 	}
 	var s Session
 	if err := json.Unmarshal(raw, &s); err != nil {
-		return nil, fmt.Errorf("parsing %s: %w", path, err)
+		return nil, fmt.Errorf("%w: parsing %s: %w", ErrNoSession, path, err)
 	}
 	if s.AccessToken == "" {
-		return nil, fmt.Errorf("%s: access_token is empty (create one with `chimera auth login`)", path)
+		return nil, fmt.Errorf("%w: %s: access_token is empty (create one with `chimera auth login`)", ErrNoSession, path)
 	}
 	if len(s.Cookies) == 0 {
-		return nil, fmt.Errorf("%s: cookies are empty (token-only sessions are rejected by the WAF)", path)
+		return nil, fmt.Errorf("%w: %s: cookies are empty (token-only sessions are rejected by the WAF)", ErrNoSession, path)
 	}
 	return &s, nil
 }

@@ -172,9 +172,21 @@ use `chimera up kimi`, or the one-word form `chimera-kimi` (also
 discovers every one of them automatically.
 
 Serves in seconds, ~24 MB each, no browser process. Sessions expire after days
-to weeks; `chimera auth status` tells you when. `chimera doctor` checks the
-whole install — session files, gateway ports, disk, `.env` keys — in one
-command, never printing a secret.
+to weeks — and a session file that is present, parseable, and "valid for 74
+days" can still be dead server-side. `chimera doctor` checks the whole install
+— session files, gateway ports, disk, `.env` keys — in one command, never
+printing a secret; offline it can only say a session is *present, liveness
+unverified*. `chimera canary` is the proof: one real turn per provider,
+classified.
+
+| Command | What it does |
+|---|---|
+| `chimera auth login <provider>` | log in once in a browser, store the session |
+| `chimera up [provider\|all]` | start backends on the first free ports in 8000–8011 |
+| `chimera smoke` | health → models → one real answer, through a running gateway |
+| `chimera canary [provider\|all] [--json] [--continuity] [--interval 15m]` | one real minimal turn per provider, in-process (no gateway): `ok`, `session_expired`, `protocol_drift`, `entitlement`, `waf_challenge`, `rate_limited`, `unreachable`, `no_session`; exit 1 if any fail; `--interval` loops and serves Prometheus metrics |
+| `chimera doctor [--probe]` | local install check; `--probe` adds the canary turn per session |
+| `chimera config` | what this binary resolved, and why |
 
 ### 2. Headful — the real browser, harder to detect
 

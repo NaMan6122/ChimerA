@@ -22,6 +22,7 @@ import (
 	"bufio"
 	"crypto/md5"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -86,6 +87,26 @@ func NewClient(sess *webapi.Session, timeout time.Duration, model, sessionPath s
 		cookies:     sess.Cookies,
 		sessionPath: sessionPath,
 	}
+}
+
+// isGuestToken reports whether a chatglm.cn JWT was minted for an anonymous
+// visitor (claim is_guest=true). The site hands every visitor a refresh token
+// before sign-in, so a harvest that fires too early stores one; it refreshes
+// fine but every turn answers 429 status 10061 "请登录后再试" (measured
+// 2026-12). Undecodable tokens are not judged here.
+func isGuestToken(tok string) bool {
+	parts := strings.Split(tok, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	if err != nil {
+		return false
+	}
+	var claims struct {
+		IsGuest bool `json:"is_guest"`
+	}
+	return json.Unmarshal(raw, &claims) == nil && claims.IsGuest
 }
 
 // assistantAndMode resolves the model selector to assistant_id + chat_mode,
@@ -226,7 +247,10 @@ func (c *Client) Refresh() error {
 		return fmt.Errorf("glm refresh decode: %w", err)
 	}
 	if wrap.Result.AccessToken == "" {
-		return fmt.Errorf("glm refresh rejected: status=%d message=%q (session stale — re-export)", wrap.Status, wrap.Message)
+		// HTTP 200 with no token is the vendor's body-level rejection of the
+		// refresh credential: the same verdict as a 401, so the same sentinel
+		// (otherwise callers print a generic error instead of re-export).
+		return fmt.Errorf("%w: glm refresh rejected: status=%d message=%q (session stale — re-export)", webapi.ErrSessionExpired, wrap.Status, wrap.Message)
 	}
 	c.access = wrap.Result.AccessToken
 	c.accessUntil = time.Now().Add(accessTTL)

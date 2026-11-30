@@ -394,3 +394,18 @@ func TestProviderImplementsInterface(t *testing.T) {
 		IsLoggedIn() (bool, error)
 	} = New(&config.Config{})
 }
+
+func TestStripWebMarkup(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"ZEBRA-41<MemoryCite />", "ZEBRA-41"},
+		{"You like Go <MemoryCite id=\"m1\"/> and Rust.", "You like Go and Rust."},
+		{"Paris is the capital.citeturn0search0", "Paris is the capital."},
+		{"plain answer", "plain answer"},
+		{"code: `<div/>` stays", "code: `<div/>` stays"},
+	}
+	for _, c := range cases {
+		if got := stripWebMarkup(c.in); got != c.want {
+			t.Errorf("stripWebMarkup(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}

@@ -63,6 +63,10 @@ func (p *Provider) Init(_ *rod.Page, cfg *config.Config) error {
 	if err != nil {
 		return err
 	}
+	if isGuestToken(sess.AccessToken) {
+		return fmt.Errorf("%w: %s holds a chatglm.cn guest (visitor) token, not a signed-in one — chatglm.cn now refuses guests (status 10061); run `chimera auth login glm` and finish signing in before the window closes",
+			webapi.ErrSessionExpired, path)
+	}
 	p.sess = sess
 	p.client = NewClient(sess, cfg.ResponseTimeout+30*time.Second, cfg.GLMWebModel, path)
 	if cfg.GLMURL != "" {

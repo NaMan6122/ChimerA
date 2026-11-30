@@ -77,13 +77,15 @@ func (p *Provider) Init(_ *rod.Page, cfg *config.Config) error {
 		}
 	}
 
-	// A cheap authenticated call doubles as a session check. A 401/403 means the
-	// token is dead; anything else (e.g. a CDN challenge) is left to request time
+	// A cheap authenticated call doubles as a session check. A 401/403 or an
+	// auth envelope code (40003 INVALID_TOKEN) means the token is dead: the pool
+	// must skip the provider instead of logging it "ready" and then failing
+	// every turn. Anything else (e.g. a CDN challenge) is left to request time
 	// so a transient failure does not take the transport down.
 	ok, err := p.IsLoggedIn()
 	if err != nil {
 		var he *webapi.HTTPError
-		if errors.As(err, &he) && (he.Status == 401 || he.Status == 403) {
+		if errors.Is(err, webapi.ErrSessionExpired) || (errors.As(err, &he) && (he.Status == 401 || he.Status == 403)) {
 			return fmt.Errorf("deepseek web session rejected (re-export %s): %w", cfg.SessionPath(config.ProviderDeepSeek), err)
 		}
 		p.log.Warnf("deepseek session probe inconclusive: %v", err)

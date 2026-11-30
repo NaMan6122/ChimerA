@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/chimera/chimera/internal/auth"
+	"github.com/chimera/chimera/internal/canary"
 	"github.com/chimera/chimera/internal/config"
 	"github.com/chimera/chimera/internal/logging"
 	"github.com/chimera/chimera/internal/meter"
@@ -310,14 +311,23 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 
 // writeJSONError writes a consistent OpenAI-style JSON error.
 func writeJSONError(w http.ResponseWriter, status int, code, message string) {
+	writeJSONErrorCode(w, status, code, "", message)
+}
+
+// writeJSONErrorCode is writeJSONError plus the optional OpenAI-style "code"
+// field (omitted when empty). Provider failures carry their canary class
+// there, so clients can branch on session_expired without parsing prose.
+func writeJSONErrorCode(w http.ResponseWriter, status int, typ, code, message string) {
+	body := map[string]string{
+		"type":    typ,
+		"message": message,
+	}
+	if code != "" {
+		body["code"] = code
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"error": map[string]string{
-			"type":    code,
-			"message": message,
-		},
-	})
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{"error": body})
 }
 
 // tenantOf resolves the caller tenant ("default" for single-key or open gateways).
@@ -663,8 +673,11 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 // SendMessage, telemetry, usage recording, and session-URL persistence.
 // Shared by chat and responses handlers so outcomes can never drift.
 // Returns the assistant text on success (code 200); otherwise the HTTP
-// code + error type/message for writeJSONError.
-func (s *Server) doProviderTurn(r *http.Request, alog *logging.Logger, provider providers.Provider, mu *sync.Mutex, providerName, model, tenant, prompt, threadID, sessionID string) (string, int, string, string) {
+// code + error type/message for writeJSONErrorCode, plus — for provider
+// failures — the canary class as the OpenAI-style error "code"
+// (session_expired, protocol_drift, ...), so a dead session tells the client
+// to re-export instead of reading as a generic provider_error.
+func (s *Server) doProviderTurn(r *http.Request, alog *logging.Logger, provider providers.Provider, mu *sync.Mutex, providerName, model, tenant, prompt, threadID, sessionID string) (text string, status int, errType, errMsg, errCode string) {
 	if mu == nil {
 		mu = &s.mu
 	}
@@ -674,11 +687,11 @@ func (s *Server) doProviderTurn(r *http.Request, alog *logging.Logger, provider 
 		telemetry.ObserveProviderError(providerName, "lock_timeout")
 		if r.Context().Err() != nil {
 			telemetry.ObserveChatRequest(providerName, model, "499")
-			return "", 499, "client_closed", "client disconnected while waiting for provider lock"
+			return "", 499, "client_closed", "client disconnected while waiting for provider lock", ""
 		}
 		telemetry.ObserveChatRequest(providerName, model, "504")
 		s.recordUsage(tenant, providerName, model, false, len(prompt), 0, time.Since(lockStart), 504)
-		return "", http.StatusGatewayTimeout, "provider_busy", "provider busy, try again later"
+		return "", http.StatusGatewayTimeout, "provider_busy", "provider busy, try again later", ""
 	}
 	telemetry.ObserveLockWait(providerName, time.Since(lockStart))
 	sendStart := time.Now()
@@ -686,11 +699,12 @@ func (s *Server) doProviderTurn(r *http.Request, alog *logging.Logger, provider 
 	mu.Unlock()
 	telemetry.ObserveResponseDuration(providerName, false, time.Since(sendStart))
 	if err != nil {
-		alog.Errorf("Provider %s error: %v", providerName, err)
-		telemetry.ObserveProviderError(providerName, "send_error")
+		class := canary.Classify(err)
+		alog.Errorf("Provider %s error (%s): %v", providerName, class, err)
+		telemetry.ObserveProviderError(providerName, string(class))
 		telemetry.ObserveChatRequest(providerName, model, "500")
 		s.recordUsage(tenant, providerName, model, false, len(prompt), 0, time.Since(sendStart), 500)
-		return "", http.StatusInternalServerError, "provider_error", fmt.Sprintf("provider error: %v", err)
+		return "", http.StatusInternalServerError, "provider_error", canary.Describe(providerName, err), string(class)
 	}
 	telemetry.RecordSuccess(providerName)
 	telemetry.ObserveChatRequest(providerName, model, "200")
@@ -698,7 +712,7 @@ func (s *Server) doProviderTurn(r *http.Request, alog *logging.Logger, provider 
 	if sessionID != "" {
 		s.saveSessionURL(threadID, provider) // threadID is the tenant-scoped key
 	}
-	return resp.Message, http.StatusOK, "", ""
+	return resp.Message, http.StatusOK, "", "", ""
 }
 
 // handleChatCompletions handles OpenAI-compatible chat completions.
@@ -821,12 +835,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// Non-streaming — per-provider serialized with timeout (no infinite hang).
 	turnStart := time.Now()
-	text, code, errType, errMsg := s.doProviderTurn(r, alog, provider, mu, providerName, req.Model, tenant, prompt, threadID, sessionID)
+	text, code, errType, errMsg, errCode := s.doProviderTurn(r, alog, provider, mu, providerName, req.Model, tenant, prompt, threadID, sessionID)
 	// Preserve the turn locally: what was asked, what came back (or failed).
 	s.recordTurn(transcriptID(sessionID, tenant, req.Messages), providerName, provider.ModelID(),
 		lastUserMsg, prompt, text, turnFailure(code, errMsg), time.Since(turnStart))
 	if code != http.StatusOK {
-		writeJSONError(w, code, errType, errMsg)
+		writeJSONErrorCode(w, code, errType, errCode, errMsg)
 		return
 	}
 
@@ -942,11 +956,11 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 
 	turnStart := time.Now()
-	text, code, errType, errMsg := s.doProviderTurn(r, alog, provider, mu, providerName, req.Model, tenant, prompt, threadID, sessionID)
+	text, code, errType, errMsg, errCode := s.doProviderTurn(r, alog, provider, mu, providerName, req.Model, tenant, prompt, threadID, sessionID)
 	s.recordTurn(transcriptID(sessionID, tenant, msgs), providerName, provider.ModelID(),
 		extractLastUserMessage(msgs), prompt, text, turnFailure(code, errMsg), time.Since(turnStart))
 	if code != http.StatusOK {
-		writeJSONError(w, code, errType, errMsg)
+		writeJSONErrorCode(w, code, errType, errCode, errMsg)
 		return
 	}
 
@@ -1138,8 +1152,9 @@ func (s *Server) handleStreamingCompletionWithProvider(w http.ResponseWriter, r 
 	mu.Unlock()
 	telemetry.ObserveResponseDuration(providerName, true, time.Since(sendStart))
 	if err != nil {
-		alog.Errorf("Provider %s streaming error: %v", providerName, err)
-		telemetry.ObserveProviderError(providerName, "send_error")
+		class := canary.Classify(err)
+		alog.Errorf("Provider %s streaming error (%s): %v", providerName, class, err)
+		telemetry.ObserveProviderError(providerName, string(class))
 		telemetry.ObserveChatRequest(providerName, req.Model, "500")
 		s.recordUsage(tenant, providerName, req.Model, true, len(prompt), 0, time.Since(sendStart), 500)
 		s.recordTurn(transcriptID(sessionID, tenant, req.Messages), providerName, provider.ModelID(),
@@ -1149,7 +1164,7 @@ func (s *Server) handleStreamingCompletionWithProvider(w http.ResponseWriter, r 
 			Object:  "chat.completion.chunk",
 			Created: created,
 			Model:   provider.ModelID(),
-			Choices: []models.ChunkChoice{{Index: 0, Delta: models.DeltaMsg{Content: fmt.Sprintf("Error: %v", err)}, FinishReason: "stop"}},
+			Choices: []models.ChunkChoice{{Index: 0, Delta: models.DeltaMsg{Content: "Error: " + canary.Describe(providerName, err)}, FinishReason: "stop"}},
 		}
 		sendSSE(w, errorChunk)
 		flusher.Flush()
