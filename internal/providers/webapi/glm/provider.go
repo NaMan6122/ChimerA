@@ -149,6 +149,18 @@ func (p *Provider) ExtractResponse() (string, error) {
 	return "", nil
 }
 
+// Fork reports providers.ErrForkUnsupported. GLM continues by conversation_id
+// alone — there is no parent pointer on the wire, so the server appends every
+// turn to the conversation's single tail. Two threads sharing that id would
+// interleave into one linear transcript, not branch. Worse, the self-heal in
+// SendMessage DELETES a conversation it replaces, so one thread's recovery
+// would destroy the other's context.
+func (p *Provider) Fork(_, _ string) error {
+	return fmt.Errorf("%w: glm continues by conversation_id only (no parent pointer to branch at)", providers.ErrForkUnsupported)
+}
+
+var _ providers.Forker = (*Provider)(nil)
+
 func shortID(id string) string {
 	if len(id) > 8 {
 		return id[:8]

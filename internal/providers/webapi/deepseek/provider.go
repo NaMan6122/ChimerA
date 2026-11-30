@@ -37,6 +37,10 @@ type Provider struct {
 type convState struct {
 	sessionID string
 	parentID  string
+	// branched marks a thread created by Fork that has not completed a turn
+	// yet. Its first turn must not self-heal onto a fresh chat: that would
+	// silently drop the inherited context (providers.Forker contract).
+	branched bool
 }
 
 // New returns an uninitialized web transport; call Init before serving.
@@ -122,6 +126,18 @@ func (p *Provider) SendMessage(text string, threadID string) (*models.ProviderRe
 
 	res, err := p.client.Send(conv.sessionID, conv.parentID, text, p.cfg.DeepSeekWebThinking)
 
+	if conv.branched {
+		// A fork's first turn either lands on the inherited parent or fails
+		// loudly: both self-heals below would replace the conversation. A
+		// biz_code 26 here would mean the vendor refused a non-leaf parent.
+		if err != nil {
+			return nil, fmt.Errorf("deepseek: first turn on a forked session failed (not retrying on a fresh chat, which would drop the inherited context): %w", err)
+		}
+		if strings.TrimSpace(res.Content) == "" {
+			return nil, fmt.Errorf("deepseek: first turn on a forked session returned an empty response (not retrying on a fresh chat, which would drop the inherited context)")
+		}
+	}
+
 	// The vendor invalidates a parent message id when a conversation is reset
 	// server-side (or when two requests race for the same parent). Every later
 	// turn then fails with biz_code 26 "invalid message id" — permanently, until
@@ -186,6 +202,18 @@ func (p *Provider) SendMessage(text string, threadID string) (*models.ProviderRe
 	}, nil
 }
 
+// Fork makes dstThread a branch of srcThread (providers.Forker): same chat
+// session, same parent_message_id, so the next turn on either thread creates a
+// sibling under that parent. Turns are serialized by the gateway's
+// per-provider mutex, so two siblings never race for one parent — the race is
+// what README known issue #1 (biz_code 26) describes, not sequential siblings.
+func (p *Provider) Fork(srcThread, dstThread string) error {
+	return p.convs.Fork(srcThread, dstThread, func(c convState) convState {
+		c.branched = true
+		return c
+	})
+}
+
 func usageInt(u map[string]any, key string) int {
 	if v, ok := u[key].(float64); ok {
 		return int(v)
@@ -230,4 +258,7 @@ func (p *Provider) SessionExpiry() (time.Time, bool) {
 	return p.sess.ExpiresAt()
 }
 
-var _ providers.Provider = (*Provider)(nil)
+var (
+	_ providers.Provider = (*Provider)(nil)
+	_ providers.Forker   = (*Provider)(nil)
+)

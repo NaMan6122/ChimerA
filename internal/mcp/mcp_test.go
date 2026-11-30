@@ -268,13 +268,13 @@ func TestToolsList(t *testing.T) {
 		tm := tl.(map[string]any)
 		byName[tm["name"].(string)] = tm
 	}
-	for _, want := range []string{"chat", "refresh", "providers"} {
+	for _, want := range []string{"chat", "refresh", "fork", "providers"} {
 		if _, ok := byName[want]; !ok {
 			t.Errorf("tools/list is missing %q", want)
 		}
 	}
-	if len(byName) != 3 {
-		t.Errorf("want exactly 3 tools, got %d", len(byName))
+	if len(byName) != 4 {
+		t.Errorf("want exactly 4 tools, got %d", len(byName))
 	}
 	chat := byName["chat"]
 	schema, ok := chat["inputSchema"].(map[string]any)

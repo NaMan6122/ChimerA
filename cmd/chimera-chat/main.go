@@ -132,6 +132,70 @@ type sessionLoadedMsg struct {
 	err  error
 }
 
+// forkedMsg carries a completed /fork: the client already pointed at the
+// branch, or the error that kept the current conversation in place.
+type forkedMsg struct {
+	client *spin.Client
+	from   string
+	chars  int
+	err    error
+}
+
+// fork branches the current conversation (POST /v1/sessions/fork) off the UI
+// goroutine. The branch shares the upstream conversation and its parent
+// message, so it keeps the full context at zero re-send cost; the original
+// session is left intact upstream. No /v1/refresh here — that would clear the
+// conversation being branched.
+func (m *model) fork(to string) tea.Cmd {
+	if m.client.Turns == 0 {
+		m.append(kindNotice, "nothing to fork yet — send a message first, then /fork branches from it")
+		m.refreshViewport()
+		return nil
+	}
+	if to == "" {
+		to = fmt.Sprintf("chat-%d", time.Now().UnixNano())
+	}
+	// The client's Session is the provider-side id actually in use (it gains
+	// a -cN suffix after a compaction), which is what the gateway knows.
+	from := m.client.Session
+	chars := 0
+	if m.ledger != nil {
+		chars = m.ledger.EstUpstream()
+	}
+	branch := spin.NewClient(m.client.BaseURL, m.token, m.client.Model, to)
+	branch.HTTP = m.client.HTTP
+	m.append(kindNotice, "forking "+short(from)+"…")
+	m.refreshViewport()
+	return func() tea.Msg {
+		err := branch.Fork(from)
+		return forkedMsg{client: branch, from: from, chars: chars, err: err}
+	}
+}
+
+// applyFork switches the TUI onto a completed branch: a new harness session
+// (transcript, ledger seeded with the inherited context) on the same backend.
+func (m *model) applyFork(msg forkedMsg) {
+	if msg.err != nil {
+		m.append(kindError, msg.err.Error())
+		m.refreshViewport()
+		return
+	}
+	m.client = msg.client
+	if m.ledger != nil {
+		m.ledger.Close()
+	}
+	m.ledger = nil // rewire opens the branch's own ledger
+	m.rewire()
+	m.ledger.Inherit(msg.from, msg.chars)
+	m.rotateTranscript()
+	if m.rec != nil {
+		m.rec.Note("note", "forked from session "+msg.from+" — this conversation continues its upstream context")
+	}
+	m.append(kindNotice, fmt.Sprintf("forked %s → %s — same upstream context, nothing re-sent; the original stays live upstream (branch it again: chimera-spin -fork-from %s)",
+		short(msg.from), short(m.client.Session), msg.from))
+	m.refreshViewport()
+}
+
 func main() {
 	var (
 		baseURL, token, modelID, session, root string
@@ -406,6 +470,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case forkedMsg:
+		m.applyFork(msg)
+		return m, nil
+
 	case sessionLoadedMsg:
 		if msg.err != nil {
 			m.append(kindError, msg.err.Error())
@@ -575,6 +643,7 @@ func (m *model) submit() (tea.Model, tea.Cmd) {
 			"/backends        list gateways found on localhost:8000-8011",
 			"/use <provider>  switch backend, e.g. /use deepseek  (also /use 8010 or /use <url>)",
 			"/new             new conversation on the current backend",
+			"/fork [id]       branch this conversation: same upstream context, nothing re-sent",
 			"/status          current backend, model, session, workspace",
 			"/transcript      where this session is being saved on disk",
 			"/sessions        pick a preserved session to view (display only)",
@@ -592,6 +661,9 @@ func (m *model) submit() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	if task == "/fork" || strings.HasPrefix(task, "/fork ") {
+		return m, m.fork(strings.TrimSpace(strings.TrimPrefix(task, "/fork")))
+	}
 	if strings.HasPrefix(task, "/sessions ") {
 		id := strings.TrimSpace(strings.TrimPrefix(task, "/sessions "))
 		dir := m.sessionsDir

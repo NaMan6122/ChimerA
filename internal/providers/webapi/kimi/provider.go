@@ -28,6 +28,9 @@ func init() {
 type convRef struct {
 	chatID   string
 	parentID string
+	// branched marks a Fork-created thread that has not completed a turn yet;
+	// its first turn must not self-heal onto a fresh chat (providers.Forker).
+	branched bool
 }
 
 // Provider implements providers.Provider on top of kimi.ai's web API.
@@ -97,6 +100,10 @@ func (p *Provider) SendMessage(text string, threadID string) (*models.ProviderRe
 	ref, _ := p.convs.Get(threadID)
 
 	res, err := p.client.Send(text, ref.chatID, ref.parentID)
+	if err != nil && ref.branched {
+		// A fresh chat would silently drop the context the fork inherited.
+		return nil, fmt.Errorf("kimi: first turn on a forked session failed (not retrying on a fresh chat, which would drop the inherited context): %w", err)
+	}
 	if err != nil && ref.chatID != "" && !errors.Is(err, webapi.ErrSessionExpired) {
 		p.log.Warnf("kimi continuation failed (%v); retrying on a fresh chat", err)
 		res, err = p.client.Send(text, "", "")
@@ -139,6 +146,19 @@ func (p *Provider) NewChat() error {
 func (p *Provider) ExtractResponse() (string, error) {
 	return "", nil
 }
+
+// Fork makes dstThread a branch of srcThread (providers.Forker): same chat_id,
+// same parent_id, so the next turn on either thread hangs a sibling off that
+// assistant message. Sibling turns are serialized by the gateway's
+// per-provider mutex.
+func (p *Provider) Fork(srcThread, dstThread string) error {
+	return p.convs.Fork(srcThread, dstThread, func(r convRef) convRef {
+		r.branched = true
+		return r
+	})
+}
+
+var _ providers.Forker = (*Provider)(nil)
 
 func shortID(id string) string {
 	if len(id) > 8 {

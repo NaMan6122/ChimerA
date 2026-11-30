@@ -1,6 +1,10 @@
 package webapi
 
-import "sync"
+import (
+	"sync"
+
+	"github.com/chimera/chimera/internal/providers"
+)
 
 // DefaultMaxConversations caps in-memory thread->upstream conversation tables
 // across browserless providers so ephemeral X-Session-Id values cannot grow
@@ -66,6 +70,36 @@ func (s *ConvStore[V]) Set(key string, val V) {
 	}
 	s.items[key] = val
 	s.order = append(s.order, key)
+}
+
+// Fork atomically copies src's value to dst, passing it through branch first
+// when non-nil (a transport uses this to mark the copy as a fresh branch). It
+// returns providers.ErrForkUnknownSession when src is absent and
+// providers.ErrForkSessionExists when dst is already mapped. src is never
+// modified. Read and insert happen under one lock, so a concurrent Set on src
+// (a turn completing) lands either wholly before or wholly after the copy.
+func (s *ConvStore[V]) Fork(src, dst string, branch func(V) V) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureInit()
+	v, ok := s.items[src]
+	if !ok {
+		return providers.ErrForkUnknownSession
+	}
+	if _, exists := s.items[dst]; exists {
+		return providers.ErrForkSessionExists
+	}
+	if branch != nil {
+		v = branch(v)
+	}
+	for len(s.items) >= s.max && len(s.order) > 0 {
+		oldest := s.order[0]
+		s.order = s.order[1:]
+		delete(s.items, oldest)
+	}
+	s.items[dst] = v
+	s.order = append(s.order, dst)
+	return nil
 }
 
 // Delete removes key if present.

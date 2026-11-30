@@ -163,6 +163,65 @@ func (l *Ledger) Upstream() string {
 	return l.upstream
 }
 
+// Inherit seeds a forked session's ledger: the upstream conversation already
+// holds ~chars of the source's context (schemas included), so compaction must
+// count it from the first round instead of starting at zero. Recorded as a
+// "fork" entry whose prompt_chars carries the inherited estimate, so a fork of
+// this fork inherits correctly too.
+func (l *Ledger) Inherit(from string, chars int) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if chars < 0 {
+		chars = 0
+	}
+	l.chars, l.seeded = chars, true
+	l.writeLocked(ledgerEntry{Kind: "fork", Upstream: l.upstream, PromptChars: chars,
+		Text: fmt.Sprintf("forked from %s (~%d estimated chars inherited upstream; nothing re-sent)", from, chars)})
+}
+
+// UpstreamState replays a session's ledger file and reports the provider-side
+// generation in effect at its end plus the estimated characters that
+// generation holds — what a fork of the session inherits. A session that
+// compacted lives upstream as "<session>-cN", so forking the bare id would
+// branch a stale generation. ok is false when the session has no readable
+// ledger (recorded with -no-save, or never run through the harness).
+func UpstreamState(dir, session string) (upstream string, chars int, ok bool) {
+	raw, err := os.ReadFile(filepath.Join(dir, "ledgers", sanitize(session)+".ledger.jsonl"))
+	if err != nil {
+		return "", 0, false
+	}
+	seeded := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var e ledgerEntry
+		if json.Unmarshal([]byte(line), &e) != nil {
+			continue
+		}
+		if e.Upstream != "" && e.Upstream != upstream {
+			// A new generation (compaction) starts from an empty window.
+			upstream, chars, seeded = e.Upstream, 0, false
+		}
+		switch e.Kind {
+		case "fork":
+			chars, seeded = e.PromptChars, true
+		case "round":
+			if !seeded {
+				chars += toolBlockChars
+				seeded = true
+			}
+			chars += e.PromptChars + len(e.Text)
+		case "result":
+			chars += len(e.Text)
+		}
+	}
+	return upstream, chars, upstream != ""
+}
+
 // CompactSummary distills the working copy into the seed message for a fresh
 // upstream conversation: the task, the shape of the work so far, and the most
 // recent tool results (the only context a continuation reliably needs).

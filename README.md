@@ -302,7 +302,9 @@ chmod +x .git/hooks/prepare-commit-msg .git/hooks/pre-push
 
 - **One endpoint, eight subscriptions.** `PROVIDER=all` routes every provider
   behind one gateway by `chimera-*` model id; `X-Session-Id` gives
-  conversation continuity; `POST /v1/refresh` recovers a stale thread without
+  conversation continuity; `POST /v1/sessions/fork` branches a live session
+  upstream (same vendor conversation and parent, nothing re-sent);
+  `POST /v1/refresh` recovers a stale thread without
   a restart. Shapes: [`docs/API.md`](docs/API.md).
 - **Tool calling without a tool-calling API.** Signatures injected into the
   prompt, a brace-depth parser that survives code fences, unknown-name
@@ -429,6 +431,9 @@ Documented because they are measured, not because they are ignored.
 1. **Concurrent requests on one browserless conversation can poison it.**
    DeepSeek answers `biz_code 26` forever after a stale parent id. Recover
    with `POST /v1/refresh`; isolate concurrent clients with `X-Session-Id`.
+   Forks of one conversation (`/v1/sessions/fork`) are safe: a gateway
+   process serializes every turn per provider, so siblings never race for a
+   parent (forks live in the process that made them).
 2. **Provider failures after SSE headers are committed return HTTP 200** with
    the error inside the stream. Check the body, not just the status.
 3. **DeepSeek rate-limits per account.** "Messages too frequent" surfaces as
