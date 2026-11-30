@@ -1,0 +1,67 @@
+# Example: triage a failing test run through a Chimera relay.
+#
+# Copy to .github/workflows/ in YOUR repository and replace the test command.
+# Secrets CHIMERA_URL and CHIMERA_TOKEN as in pr-review.yml; see docs/CI.md.
+#
+# Tests run as usual; only when they fail does the tail of the log go to the
+# relay. The triage is advisory: fail-on-error is off, so a sleeping relay
+# never masks the real result, and the job still fails on the test outcome.
+name: chimera-test-triage
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        id: test
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          go test ./... 2>&1 | tee "$RUNNER_TEMP/test.log"
+
+      - name: Keep the useful part of the log
+        if: steps.test.outcome == 'failure'
+        run: |
+          # Failures plus their surroundings, capped; the action truncates too.
+          { grep -n -B5 -A30 -E '^(--- FAIL|FAIL|panic:)' "$RUNNER_TEMP/test.log" || tail -n 300 "$RUNNER_TEMP/test.log"; } \
+            | head -c 60000 > "$RUNNER_TEMP/failures.txt"
+
+      - name: Triage
+        # Fork PRs get no secrets; skip the call rather than fail on an empty token.
+        if: steps.test.outcome == 'failure' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: NaMan6122/ChimerA@main # pin to a release tag or a full commit SHA
+        with:
+          base-url: ${{ secrets.CHIMERA_URL }}
+          token: ${{ secrets.CHIMERA_TOKEN }}
+          model: chimera-deepseek
+          prompt: >-
+            These tests failed in CI (log excerpt attached). For each failure:
+            the most likely cause, whether it looks flaky or real, and the
+            file to look at first. Be brief; Markdown.
+          files: ${{ runner.temp }}/failures.txt
+          output-file: ${{ runner.temp }}/triage.md
+          fail-on-error: "false"
+
+      - name: Report
+        if: steps.test.outcome == 'failure'
+        run: |
+          if [ -s "$RUNNER_TEMP/triage.md" ]; then
+            { echo "## Test triage (Chimera)"; echo; cat "$RUNNER_TEMP/triage.md"; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "::error::tests failed — see the log above and the job summary"
+          exit 1

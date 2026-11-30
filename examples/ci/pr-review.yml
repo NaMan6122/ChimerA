@@ -1,0 +1,83 @@
+# Example: AI pull-request review through a Chimera relay.
+#
+# Copy to .github/workflows/ in YOUR repository. Needs two repository secrets:
+#   CHIMERA_URL    the relay's base URL, e.g. https://chimera.your-tailnet.ts.net/v1
+#   CHIMERA_TOKEN  one API_TOKENS entry from the relay (revocable; never a vendor cookie)
+# Setup and security model: docs/CI.md.
+#
+# The point of the two steps: step 1 sends the diff once; step 2 asks for the
+# review on the SAME upstream conversation (the default session is
+# gha-<run_id>-<attempt>-<job>), so it sends one sentence — not the diff again.
+name: chimera-pr-review
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: chimera-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    # Fork PRs get no secrets, and their diff is untrusted prompt input.
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Relay on a tailnet? Join it first (ephemeral node, tag-scoped ACL):
+      # - uses: tailscale/github-action@v3
+      #   with:
+      #     oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+      #     oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+      #     tags: tag:ci
+
+      - name: Collect the diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: git diff --unified=5 "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/pr.diff"
+
+      - name: Turn 1 — hand over the diff
+        uses: NaMan6122/ChimerA@main # pin to a release tag or a full commit SHA
+        with:
+          base-url: ${{ secrets.CHIMERA_URL }}
+          token: ${{ secrets.CHIMERA_TOKEN }}
+          model: chimera-deepseek
+          system: You are a meticulous senior reviewer. Be specific, cite file:line, skip praise.
+          prompt: The attached file is a pull-request diff. Read it and reply with only READY.
+          files: ${{ runner.temp }}/pr.diff
+
+      - name: Turn 2 — ask for the review (same conversation, no re-send)
+        id: review
+        uses: NaMan6122/ChimerA@main
+        with:
+          base-url: ${{ secrets.CHIMERA_URL }}
+          token: ${{ secrets.CHIMERA_TOKEN }}
+          model: chimera-deepseek
+          prompt: >-
+            Now review that diff. List concrete problems (bugs, missing tests,
+            risky changes) as a Markdown bullet list, most severe first. If
+            nothing is worth flagging, say so in one line.
+          output-file: ${{ runner.temp }}/review.md
+
+      - name: Post the review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        # The reply is model output — read it from the file, never via ${{ }} here.
+        run: |
+          {
+            echo "### Chimera review"
+            echo
+            cat "$RUNNER_TEMP/review.md"
+          } > "$RUNNER_TEMP/comment.md"
+          gh pr comment "$PR" --body-file "$RUNNER_TEMP/comment.md"
