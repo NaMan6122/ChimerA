@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/chimera/chimera/internal/auth"
+	"github.com/chimera/chimera/internal/canary"
 	"github.com/chimera/chimera/internal/config"
 	"github.com/chimera/chimera/internal/logging"
 	"github.com/chimera/chimera/internal/meter"
@@ -60,6 +61,10 @@ type Server struct {
 	// repeat it into a conversation that already holds it.
 	convMu   sync.Mutex
 	convSeen map[string]*convTracker
+	// tenantGen counts tenant-scoped refreshes per (tenant, provider); it is
+	// part of every thread key those turns produce (see tenantScope). Guarded
+	// by convMu.
+	tenantGen map[string]uint64
 }
 
 // convTracker is the high-water mark for one upstream conversation.
@@ -306,14 +311,23 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 
 // writeJSONError writes a consistent OpenAI-style JSON error.
 func writeJSONError(w http.ResponseWriter, status int, code, message string) {
+	writeJSONErrorCode(w, status, code, "", message)
+}
+
+// writeJSONErrorCode is writeJSONError plus the optional OpenAI-style "code"
+// field (omitted when empty). Provider failures carry their canary class
+// there, so clients can branch on session_expired without parsing prose.
+func writeJSONErrorCode(w http.ResponseWriter, status int, typ, code, message string) {
+	body := map[string]string{
+		"type":    typ,
+		"message": message,
+	}
+	if code != "" {
+		body["code"] = code
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"error": map[string]string{
-			"type":    code,
-			"message": message,
-		},
-	})
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{"error": body})
 }
 
 // tenantOf resolves the caller tenant ("default" for single-key or open gateways).
@@ -659,8 +673,11 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 // SendMessage, telemetry, usage recording, and session-URL persistence.
 // Shared by chat and responses handlers so outcomes can never drift.
 // Returns the assistant text on success (code 200); otherwise the HTTP
-// code + error type/message for writeJSONError.
-func (s *Server) doProviderTurn(r *http.Request, alog *logging.Logger, provider providers.Provider, mu *sync.Mutex, providerName, model, tenant, prompt, threadID, sessionID string) (string, int, string, string) {
+// code + error type/message for writeJSONErrorCode, plus — for provider
+// failures — the canary class as the OpenAI-style error "code"
+// (session_expired, protocol_drift, ...), so a dead session tells the client
+// to re-export instead of reading as a generic provider_error.
+func (s *Server) doProviderTurn(r *http.Request, alog *logging.Logger, provider providers.Provider, mu *sync.Mutex, providerName, model, tenant, prompt, threadID, sessionID string) (text string, status int, errType, errMsg, errCode string) {
 	if mu == nil {
 		mu = &s.mu
 	}
@@ -670,11 +687,11 @@ func (s *Server) doProviderTurn(r *http.Request, alog *logging.Logger, provider 
 		telemetry.ObserveProviderError(providerName, "lock_timeout")
 		if r.Context().Err() != nil {
 			telemetry.ObserveChatRequest(providerName, model, "499")
-			return "", 499, "client_closed", "client disconnected while waiting for provider lock"
+			return "", 499, "client_closed", "client disconnected while waiting for provider lock", ""
 		}
 		telemetry.ObserveChatRequest(providerName, model, "504")
 		s.recordUsage(tenant, providerName, model, false, len(prompt), 0, time.Since(lockStart), 504)
-		return "", http.StatusGatewayTimeout, "provider_busy", "provider busy, try again later"
+		return "", http.StatusGatewayTimeout, "provider_busy", "provider busy, try again later", ""
 	}
 	telemetry.ObserveLockWait(providerName, time.Since(lockStart))
 	sendStart := time.Now()
@@ -682,17 +699,20 @@ func (s *Server) doProviderTurn(r *http.Request, alog *logging.Logger, provider 
 	mu.Unlock()
 	telemetry.ObserveResponseDuration(providerName, false, time.Since(sendStart))
 	if err != nil {
-		alog.Errorf("Provider %s error: %v", providerName, err)
-		telemetry.ObserveProviderError(providerName, "send_error")
+		class := canary.Classify(err)
+		alog.Errorf("Provider %s error (%s): %v", providerName, class, err)
+		telemetry.ObserveProviderError(providerName, string(class))
 		telemetry.ObserveChatRequest(providerName, model, "500")
 		s.recordUsage(tenant, providerName, model, false, len(prompt), 0, time.Since(sendStart), 500)
-		return "", http.StatusInternalServerError, "provider_error", fmt.Sprintf("provider error: %v", err)
+		return "", http.StatusInternalServerError, "provider_error", canary.Describe(providerName, err), string(class)
 	}
 	telemetry.RecordSuccess(providerName)
 	telemetry.ObserveChatRequest(providerName, model, "200")
 	s.recordUsage(tenant, providerName, model, false, len(prompt), len(resp.Message), time.Since(sendStart), 200)
-	s.saveSessionURL(sessionID, provider)
-	return resp.Message, http.StatusOK, "", ""
+	if sessionID != "" {
+		s.saveSessionURL(threadID, provider) // threadID is the tenant-scoped key
+	}
+	return resp.Message, http.StatusOK, "", "", ""
 }
 
 // handleChatCompletions handles OpenAI-compatible chat completions.
@@ -748,6 +768,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		promptProvider = s.cfg.Provider
 	}
 	prompt := buildPrompt(req.Messages, req.Tools, promptProvider)
+	tenant := s.tenantOf(r)
 
 	// Session continuity: X-Session-Id / X-Thread-Id header or req.User
 	if sessionID != "" {
@@ -760,7 +781,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		// Save session URL after successful response (handled below)
-		threadID = sessionID // use sessionID as threadID for provider
+		// The provider keys the upstream conversation on a tenant-scoped id, so
+		// one tenant can never continue another's conversation by its name.
+		threadID = s.sessionThread(tenant, providerName, sessionID)
 	}
 
 	// A stateless client re-sends the whole history every turn. When the upstream
@@ -768,7 +791,6 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// the reason a 48k tool prompt grew by ~4k per turn. Only browserless
 	// transports keep server-side history, and a webapi->dom fallback must still
 	// receive the full prompt, so both are required.
-	tenant := s.tenantOf(r)
 	if sessionID == "" && !promptLimitApplies(provider) {
 		if _, isFallback := provider.(*providers.Fallback); !isFallback {
 			key, cont := s.isContinuation(tenant, providerName, req.Messages)
@@ -813,12 +835,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// Non-streaming — per-provider serialized with timeout (no infinite hang).
 	turnStart := time.Now()
-	text, code, errType, errMsg := s.doProviderTurn(r, alog, provider, mu, providerName, req.Model, tenant, prompt, threadID, sessionID)
+	text, code, errType, errMsg, errCode := s.doProviderTurn(r, alog, provider, mu, providerName, req.Model, tenant, prompt, threadID, sessionID)
 	// Preserve the turn locally: what was asked, what came back (or failed).
 	s.recordTurn(transcriptID(sessionID, tenant, req.Messages), providerName, provider.ModelID(),
 		lastUserMsg, prompt, text, turnFailure(code, errMsg), time.Since(turnStart))
 	if code != http.StatusOK {
-		writeJSONError(w, code, errType, errMsg)
+		writeJSONErrorCode(w, code, errType, errCode, errMsg)
 		return
 	}
 
@@ -904,6 +926,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 	prompt := buildPrompt(msgs, chatTools, promptProvider)
 
+	tenant := s.tenantOf(r)
 	sessionID := extractSessionID(r, req.User)
 	if sessionID != "" {
 		if len(msgs) > 2 {
@@ -911,7 +934,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 				prompt = pruned
 			}
 		}
-		threadID = sessionID
+		threadID = s.sessionThread(tenant, providerName, sessionID)
 	}
 
 	maxChars := s.cfg.MaxPromptChars
@@ -925,7 +948,6 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tenant := s.tenantOf(r)
 	if s.quotaExceeded(tenant) {
 		alog.Warnf("Quota exceeded for tenant %q", tenant)
 		telemetry.ObserveChatRequest(providerName, req.Model, "429")
@@ -934,11 +956,11 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 
 	turnStart := time.Now()
-	text, code, errType, errMsg := s.doProviderTurn(r, alog, provider, mu, providerName, req.Model, tenant, prompt, threadID, sessionID)
+	text, code, errType, errMsg, errCode := s.doProviderTurn(r, alog, provider, mu, providerName, req.Model, tenant, prompt, threadID, sessionID)
 	s.recordTurn(transcriptID(sessionID, tenant, msgs), providerName, provider.ModelID(),
 		extractLastUserMessage(msgs), prompt, text, turnFailure(code, errMsg), time.Since(turnStart))
 	if code != http.StatusOK {
-		writeJSONError(w, code, errType, errMsg)
+		writeJSONErrorCode(w, code, errType, errCode, errMsg)
 		return
 	}
 
@@ -999,9 +1021,14 @@ func turnFailure(code int, errMsg string) string {
 // instead of producing one file per turn, and the digest is deterministic,
 // so a conversation continued after a gateway restart lands in the same file.
 // UI side-requests (title/tag generation) have a different opening and so get
-// their own small, deletable transcripts.
+// their own small, deletable transcripts. Other tenants' session ids are
+// prefixed with the tenant, so two tenants reusing one id never interleave
+// their turns in one local transcript; the operator's own ids stay as sent.
 func transcriptID(sessionID, tenant string, msgs []models.ChatMessage) string {
 	if sessionID != "" {
+		if tenant != "" && tenant != auth.DefaultTenant {
+			return tenant + "--" + sessionID
+		}
 		return sessionID
 	}
 	h := sha256.New()
@@ -1037,8 +1064,9 @@ func (s *Server) recordTurn(sessionID, providerName, model, userMsg, prompt, ans
 	})
 }
 
-// saveSessionURL persists the conversation URL for X-Session-Id continuity.
-// No-op when sessionID empty or sessionMgr nil (single mode).
+// saveSessionURL persists the conversation URL for X-Session-Id continuity,
+// keyed by the tenant-scoped thread key (sessionThread), never the raw id.
+// No-op when the key is empty or sessionMgr nil (single mode).
 func (s *Server) saveSessionURL(sessionID string, provider providers.Provider) {
 	if sessionID == "" || s.sessionMgr == nil || provider == nil {
 		return
@@ -1060,7 +1088,11 @@ func (s *Server) handleStreamingCompletion(w http.ResponseWriter, r *http.Reques
 		provider = s.provider
 		mu = &s.mu
 	}
-	s.handleStreamingCompletionWithProvider(w, r, prompt, threadID, req, provider, mu, extractSessionID(r, req.User))
+	sessionID := extractSessionID(r, req.User)
+	if sessionID != "" {
+		threadID = s.sessionThread(s.tenantOf(r), provider.Name(), sessionID)
+	}
+	s.handleStreamingCompletionWithProvider(w, r, prompt, threadID, req, provider, mu, sessionID)
 }
 
 // handleStreamingCompletionWithProvider is the pooled-aware streaming path (per-provider mutex and model).
@@ -1120,8 +1152,9 @@ func (s *Server) handleStreamingCompletionWithProvider(w http.ResponseWriter, r 
 	mu.Unlock()
 	telemetry.ObserveResponseDuration(providerName, true, time.Since(sendStart))
 	if err != nil {
-		alog.Errorf("Provider %s streaming error: %v", providerName, err)
-		telemetry.ObserveProviderError(providerName, "send_error")
+		class := canary.Classify(err)
+		alog.Errorf("Provider %s streaming error (%s): %v", providerName, class, err)
+		telemetry.ObserveProviderError(providerName, string(class))
 		telemetry.ObserveChatRequest(providerName, req.Model, "500")
 		s.recordUsage(tenant, providerName, req.Model, true, len(prompt), 0, time.Since(sendStart), 500)
 		s.recordTurn(transcriptID(sessionID, tenant, req.Messages), providerName, provider.ModelID(),
@@ -1131,7 +1164,7 @@ func (s *Server) handleStreamingCompletionWithProvider(w http.ResponseWriter, r 
 			Object:  "chat.completion.chunk",
 			Created: created,
 			Model:   provider.ModelID(),
-			Choices: []models.ChunkChoice{{Index: 0, Delta: models.DeltaMsg{Content: fmt.Sprintf("Error: %v", err)}, FinishReason: "stop"}},
+			Choices: []models.ChunkChoice{{Index: 0, Delta: models.DeltaMsg{Content: "Error: " + canary.Describe(providerName, err)}, FinishReason: "stop"}},
 		}
 		sendSSE(w, errorChunk)
 		flusher.Flush()
@@ -1140,7 +1173,9 @@ func (s *Server) handleStreamingCompletionWithProvider(w http.ResponseWriter, r 
 	telemetry.RecordSuccess(providerName)
 	telemetry.ObserveChatRequest(providerName, req.Model, "200")
 	s.recordUsage(tenant, providerName, req.Model, true, len(prompt), len(providerResp.Message), time.Since(sendStart), 200)
-	s.saveSessionURL(sessionID, provider)
+	if sessionID != "" {
+		s.saveSessionURL(threadID, provider) // threadID is the tenant-scoped key
+	}
 	text := providerResp.Message
 	// Preserve the turn locally, mirroring the non-streaming path.
 	s.recordTurn(transcriptID(sessionID, tenant, req.Messages), providerName, provider.ModelID(),
@@ -1364,7 +1399,7 @@ func hasFingerprintPrefix(fps, prefix []string) bool {
 // treated as a new conversation, never as a delta.
 func (s *Server) isContinuation(tenant, providerName string, msgs []models.ChatMessage) (string, bool) {
 	fps := messageFingerprints(msgs)
-	key := conversationKey(tenant, providerName, msgs)
+	key := conversationKey(s.tenantScope(tenant, providerName), providerName, msgs)
 
 	s.convMu.Lock()
 	defer s.convMu.Unlock()
@@ -1540,6 +1575,24 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	if mu == nil {
 		mu = &s.mu
 	}
+	tenant := s.tenantOf(r)
+	if s.tenantScopedRefresh(tenant, provider) {
+		// A browserless NewChat would clear every tenant's conversations; give
+		// this tenant a fresh generation of its own instead. Its old upstream
+		// threads are simply never addressed again and age out of the
+		// provider's bounded table.
+		gen := s.bumpTenantGen(tenant, providerName)
+		log_.Infof("Tenant-scoped refresh for %q on provider %s (generation %d)", tenant, providerName, gen)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":     "ok",
+			"provider":   providerName,
+			"model":      provider.ModelID(),
+			"scope":      "tenant",
+			"elapsed_ms": 0,
+		})
+		return
+	}
 	log_.Infof("Refresh requested for provider %s (model hint=%q) from %s", providerName, targetModel, r.RemoteAddr)
 	if !acquireProviderLock(r.Context(), mu, 30*time.Second) {
 		writeJSONError(w, http.StatusGatewayTimeout, "provider_busy", "provider busy, try again later")
@@ -1554,12 +1607,16 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "provider_error", fmt.Sprintf("refresh failed for %s: %v", providerName, err))
 		return
 	}
+	// The provider's conversation state is gone; continuation tracking must
+	// not keep sending deltas into conversations that no longer hold the rest.
+	s.forgetConversations(providerName)
 	log_.Infof("Refresh succeeded for %s in %v", providerName, elapsed)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"status":     "ok",
 		"provider":   providerName,
 		"model":      provider.ModelID(),
+		"scope":      "provider",
 		"elapsed_ms": elapsed.Milliseconds(),
 	})
 }

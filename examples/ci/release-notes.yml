@@ -1,0 +1,60 @@
+# Example: draft release notes from git history through a Chimera relay.
+#
+# Copy to .github/workflows/ in YOUR repository. Secrets CHIMERA_URL and
+# CHIMERA_TOKEN as in pr-review.yml; see docs/CI.md.
+#
+# Run it by hand (Actions -> chimera-release-notes -> Run workflow). The draft
+# lands in the job summary and as an artifact; a human edits and publishes.
+name: chimera-release-notes
+
+on:
+  workflow_dispatch:
+    inputs:
+      from:
+        description: Previous release tag (empty = the latest tag reachable from HEAD)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Collect commits since the last release
+        id: log
+        env:
+          FROM: ${{ inputs.from }}
+        run: |
+          from="${FROM:-$(git describe --tags --abbrev=0 2>/dev/null || true)}"
+          range="${from:+$from..}HEAD"
+          git log --no-merges --format='- %s (%h)%n%w(0,2,2)%b' "$range" > "$RUNNER_TEMP/commits.txt"
+          echo "range=$range" >> "$GITHUB_OUTPUT"
+
+      - name: Draft the notes
+        uses: NaMan6122/ChimerA@main # pin to a release tag or a full commit SHA
+        with:
+          base-url: ${{ secrets.CHIMERA_URL }}
+          token: ${{ secrets.CHIMERA_TOKEN }}
+          model: chimera-chatgpt
+          prompt: >-
+            Draft release notes in Markdown from the attached commit log
+            (${{ steps.log.outputs.range }}). Group under Added / Changed /
+            Fixed, one line per user-visible change, drop chores and CI-only
+            commits, and do not invent anything that is not in the log.
+          files: ${{ runner.temp }}/commits.txt
+          output-file: ${{ runner.temp }}/release-notes.md
+
+      - name: Publish the draft for review
+        run: cat "$RUNNER_TEMP/release-notes.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-notes-draft
+          path: ${{ runner.temp }}/release-notes.md

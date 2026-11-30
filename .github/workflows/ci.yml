@@ -25,6 +25,16 @@ jobs:
       - name: Test (race)
         run: go test -race ./...
 
+  action:
+    name: lint the composite action
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: action.yml and examples parse
+        run: ruby -ryaml -e 'ARGV.each { |f| YAML.load_file(f) }' action.yml examples/ci/*.yml
+      - name: shellcheck
+        run: shellcheck scripts/ci/chimera-ask.sh
+
   docker:
     name: docker build + smoke
     runs-on: ubuntu-latest

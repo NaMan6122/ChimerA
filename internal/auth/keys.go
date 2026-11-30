@@ -53,6 +53,30 @@ func Open() *Keys { return &Keys{tokenTenant: map[string]string{}, open: true} }
 // IsOpen reports whether auth is disabled.
 func (k *Keys) IsOpen() bool { return k == nil || k.open }
 
+// TenantCount reports how many distinct tenants hold a credential. Several
+// tokens may share one tenant (rotation overlap), so this counts names, not
+// tokens. An open registry has zero.
+func (k *Keys) TenantCount() int {
+	if k.IsOpen() {
+		return 0
+	}
+	seen := make(map[string]struct{}, len(k.tokenTenant))
+	for _, t := range k.tokenTenant {
+		seen[t] = struct{}{}
+	}
+	return len(seen)
+}
+
+// Accepts reports whether token is a configured credential. An open registry
+// accepts nothing in particular, so it reports false.
+func (k *Keys) Accepts(token string) bool {
+	if k.IsOpen() {
+		return false
+	}
+	_, ok := k.tokenTenant[token]
+	return ok
+}
+
 // ExtractToken pulls the presented credential from Authorization Bearer,
 // x-api-key, or anthropic-api-key headers (bare token or Bearer form,
 // matching gateway convention).

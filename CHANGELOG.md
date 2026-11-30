@@ -35,6 +35,150 @@ see [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md).
   gateways the same way. `chimera ask` identifies gateways through the
   unauthenticated, un-rate-limited `GET /` rather than `/v1/models`, so
   discovery does not spend the token bucket its own turn needs.
+### Added — CI and automations
+
+- **The relay pattern ([docs/CI.md](docs/CI.md))**: the gateway on your
+  always-on machine holds the vendor sessions. CI reaches it over Tailscale,
+  a Cloudflare Tunnel (with an Access service token) or any reverse proxy,
+  and holds only a revocable per-repo `API_TOKENS` bearer token. Vendor
+  cookies never go into CI. The doc covers token issue, overlap rotation and
+  revocation, quotas, what a CI token can and cannot reach, and
+  prompt-injection hygiene.
+- **GitHub composite action** (`uses: NaMan6122/ChimerA@<ref>`, root
+  `action.yml`). It sends one new message per step on
+  `X-Session-Id: gha-<run_id>-<attempt>-<job>`, so every step of a job
+  continues one upstream conversation and turn 2 never re-sends the diff.
+  Inputs: `prompt`/`prompt-file`, `system` (sent on the first turn only),
+  `files`/`context` with a `max-chars` cap, `output-file`, `headers`.
+  Outputs: `response`, `response-file`, `session-id`, `turn`, `error`. The
+  engine, `scripts/ci/chimera-ask.sh`, is bash + curl + jq only.
+  - Always uses `stream:false`, so a provider failure cannot hide inside an
+    HTTP 200 stream.
+  - Retries only requests that never reached a vendor (connect failures,
+    502/503, `rate_limit_exceeded`, `provider_busy`). A delivered turn is
+    never sent twice.
+  - The token stays in a 0600 header file, never on the command line, and is
+    masked.
+  - Refuses plain `http://` outside loopback or Tailscale.
+  - Defangs workflow commands in server-supplied text.
+  - Never logs model output.
+- **Example workflows** in `examples/ci/`: two-turn PR review posted with
+  `gh`, release-notes drafting from `git log`, and failing-test triage
+  (advisory, `fail-on-error: false`).
+
+### Security
+
+- **`X-Session-Id` is scoped to the authenticated tenant.** Previously the raw
+  id was the provider's conversation key. On a gateway with several
+  `API_TOKENS` tenants, a tenant that sent another tenant's session id
+  continued that conversation and could read it back. This affected
+  `/v1/chat/completions` (streaming and not) and `/v1/responses`, through
+  the header or the `user` field. Keys are now derived from the tenant with a
+  self-delimiting encoding, so no session string can forge another tenant's
+  key. Gateway transcripts of non-operator tenants are stored as
+  `<tenant>--<id>`.
+- **`POST /v1/refresh` from an `API_TOKENS` tenant no longer wipes every
+  tenant's conversations** on a multi-tenant browserless gateway. It starts a
+  new conversation generation for that tenant on that provider only
+  (`"scope":"tenant"`). The
+  operator key, single-tenant gateways and DOM transports keep the
+  provider-wide reset (`"scope":"provider"`).
+- **Startup warning** when `API_HOST` is reachable beyond loopback and either
+  no token is set or the docs' example token `chimera` is accepted.
+
+### Fixed
+
+- After a provider-wide `/v1/refresh`, a stateless client that re-sends its
+  history now gets the full history upstream again. Before, it was still
+  recognised as a continuation, and only the delta reached the fresh, empty
+  conversation.
+Health checks that cannot lie. A live test after two weeks unattended found 1
+of 7 browserless providers working while `chimera doctor` reported OK and the
+`PROVIDER=all` pool logged every provider "ready".
+
+### Added
+
+- **`chimera canary [provider|all] [--json] [--continuity] [--interval dur]`**:
+  one real minimal turn per provider with a session, driven in-process through
+  the browserless transports (no gateway needed), classified into a closed
+  vocabulary — `ok`, `session_expired`, `protocol_drift`, `entitlement`,
+  `waf_challenge`, `rate_limited`, `unreachable`, `no_session` — with latency
+  and a next action per failure. `--continuity` adds a second turn that must
+  recall a codeword (proves upstream threading). Human table by default,
+  `--json` for scripts, exit 1 if anything probed is not ok. `--interval`
+  loops and serves `chimera_canary_status{provider,class}`,
+  `chimera_canary_last_success_timestamp`, `chimera_canary_latency_seconds`
+  and `chimera_canary_runs_total` on `--metrics-addr` (default
+  `127.0.0.1:9469`). See docs/OBSERVABILITY.md.
+- **`internal/canary.Classify`**: the shared error → class mapping, built from
+  the real failure strings (DeepSeek `40003 INVALID_TOKEN`, Kimi refresh
+  `HTTP 401`, GLM guest-session `429 status 10061`, grok `Model is not found`,
+  qwen `RGV587_ERROR`, DeepSeek "Messages too frequent", gemini `[["e",4,…]]`).
+- **`webapi.ErrNoSession`**: `LoadSession` wraps it for a present-but-unusable
+  file (unparseable, empty token or cookie jar).
+
+### Changed
+
+- **`chimera doctor` no longer says OK for a session it has not tested.**
+  Offline, a parseable session file is `INFO — file present, liveness
+  unverified` (a far-off JWT `exp` is not liveness: a kimi token "valid for 74
+  days" was already refused). `doctor --probe` now sends the canary turn per
+  session and reports its class (OK only for a real answer; FIX for
+  session_expired / protocol_drift / entitlement / waf_challenge; WARN for
+  rate_limited / unreachable), in addition to reading each gateway's
+  `/v1/health/providers`.
+- **Gateway provider errors are classified**: the OpenAI-style error gains
+  `code` (the canary class) and the message ends with the next action
+  (`re-export the session: chimera auth login deepseek`). HTTP status and
+  `type: provider_error` are unchanged. The same applies to streaming error
+  chunks and the MCP `chat` tool.
+- **`chimera_provider_errors_total{reason}`**: failed turns are labelled with
+  their class instead of the generic `send_error` (`lock_timeout` unchanged).
+- The pool's startup line says what it proved: "login probe passed, turns
+  unverified", and a skipped provider's warning names its class and fix.
+- `chimera auth check` points at `chimera canary` for the live check.
+
+### Fixed
+
+- **DeepSeek `40003 INVALID_TOKEN` is `ErrSessionExpired`** (also 40001/40002
+  and `*_TOKEN` messages, at HTTP 200 or not, on every endpoint including the
+  completion call). Previously Init waved it through as "probe inconclusive",
+  the pool logged deepseek "ready", and every turn failed as a generic
+  `provider_error`; now Init rejects the session and users get the re-export
+  message.
+- GLM: a body-level refresh rejection (HTTP 200, no token) wraps
+  `ErrSessionExpired`. Qwen: a refused refresh (401/403) or a missing
+  `refresh_token` cookie wraps `ErrSessionExpired`. Gemini: `/app` without an
+  `SNlM0e` nonce wraps `ErrSessionExpired`.
+
+### Deprecated
+
+- `scripts/provider_assessment.py` covered 3 of 8 providers; it is now a thin
+  wrapper that forwards to `chimera canary`.
+### Fixed
+- **Grok:** free accounts failed every turn with `403 Model is not found` —
+  grok.com now gates the `auto`, `expert` and `heavy` modes behind SuperGrok
+  tiers. The transport asks `/rest/modes` at startup and falls back to the
+  account's server default (`fast` on free) when the configured
+  `GROK_WEB_MODEL` is locked, logging the downgrade.
+- **GLM:** guest (visitor) sessions are now rejected at login and startup with
+  a clear message. chatglm.cn issues every visitor a refresh token before
+  sign-in; an early harvest stored one, which refreshed fine but now fails
+  every turn with `429 status 10061` since the site stopped serving guests.
+- **Gemini:** an expired Google session was reported healthy — `/app`
+  redirects a dead jar to the Google sign-in page, which carries its own
+  `SNlM0e` nonce, so every turn then failed with an opaque
+  `400 [["e",4,…]]`. The redirect now maps to `ErrSessionExpired` with the
+  re-login command.
+- **Gemini login:** `chimera auth login gemini` harvested the jar the moment
+  `__Secure-1PSID` appeared — midway through Google's sign-in redirects,
+  before `__Secure-1PSIDTS` / `SIDCC` are set — so a fresh login could store
+  a jar Google already treats as signed out. Auth specs can now name
+  companion cookies to wait for (bounded, 60 s).
+- Startup hint for a missing session pointed at a removed spike script; it
+  now says `chimera auth login <provider>`.
+- **ChatGPT:** answers no longer leak `<MemoryCite />` tags (accounts with
+  Memory on) or the private-use citation spans of web-search answers.
 
 ## [v0.5.0](https://github.com/NaMan6122/ChimerA/releases/tag/v0.5.0) — 2026-11-14
 

@@ -221,7 +221,7 @@ is ~1–2 s; on the browser path 10–20 s
 | `429 rate limit exceeded` | global token bucket: 1 request per `RATE_LIMIT_SECONDS` (default 2) | UIs fire side requests (titles, tags) around each message; raise the interval for headroom or set `RATE_LIMIT_SECONDS=0` to disable while testing |
 | `400 … message_too_long` | `MAX_PROMPT_CHARS` guard (12000 chars) — browser transport only | the browserless path is exempt; this reaches you when `TRANSPORT=auto` fell back to the browser |
 | long pause, then an error appears as the reply | provider failure after SSE headers were committed → HTTP 200 with the error inside the stream ([README known issue 2](../README.md#known-issues)) | read the reply body and the gateway logs; if it names auth, re-export the session |
-| anything else unclear | — | run `chimera doctor --probe`: it checks session files (expiry, never values), gateway ports, disk, `.env` keys, and each listening gateway's `/v1/health/providers` |
+| anything else unclear | — | run `chimera doctor --probe`: it checks session files (expiry, never values), sends one real turn per session and classifies it (`session_expired`, `protocol_drift`, …), and reads each listening gateway's `/v1/health/providers`; `chimera canary` does the turn check alone |
 
 ---
 

@@ -198,8 +198,16 @@ Recover from stale conversations without a restart. Targets `?model=` / `?provid
 or a JSON body `{"model":"chimera-qwen"}`; defaults to the active provider.
 
 ```json
-{"status":"ok","provider":"qwen","model":"chimera-qwen","elapsed_ms":412}
+{"status":"ok","provider":"qwen","model":"chimera-qwen","scope":"provider","elapsed_ms":412}
 ```
+
+`scope` says what was reset. `"provider"` means the provider's whole
+conversation table, which is what happens for the operator key
+(`API_TOKEN`), on single-tenant gateways and on DOM transports. On a
+multi-tenant browserless gateway, a refresh from an `API_TOKENS` tenant
+returns `"scope":"tenant"`. That caller's later turns on that provider,
+including those with the same `X-Session-Id`, start fresh upstream
+conversations, and other tenants' conversations are untouched.
 
 ### `GET /v1/usage`
 
@@ -233,6 +241,10 @@ selector-fallback radar. Grafana dashboard and alert rules ship in `docker/`.
 ## Headers & Sessions
 
 - `x-session-id` / `x-thread-id` (active): pins one upstream conversation.
+  The id is scoped to the authenticated tenant, so two tenants using the same
+  id get two separate conversations, and one tenant cannot continue another's
+  ([CI.md](CI.md#isolation-between-tenants)). The OpenAI `user` field is
+  accepted as a fallback carrier under the same rule.
   A stateless client that re-sends growing history is recognised by its
   conversation opening and only the new delta is sent upstream — turn 2 of a
   48k-char transcript carries ~400 chars, not the whole history.
@@ -264,8 +276,15 @@ the answer.
 | 401 | `unauthorized` | bad/missing Bearer |
 | 429 | `rate_limit_exceeded` | global token bucket empty |
 | 429 | `quota_exceeded` | tenant's monthly `QUOTA_MONTHLY_REQUESTS` exhausted |
-| 500 | `provider_error` | provider failure mid-turn |
+| 500 | `provider_error` | provider failure mid-turn; `error.code` carries the class (see below) |
 | 504 | `provider_busy` | provider lock held past the timeout budget |
+
+A `provider_error` also carries `error.code` — the same closed vocabulary
+`chimera canary` reports: `session_expired`, `protocol_drift`, `entitlement`,
+`waf_challenge`, `rate_limited`, `unreachable` — and the message ends with the
+next action, e.g.
+`{"error":{"type":"provider_error","code":"session_expired","message":"provider error (session_expired): session expired: deepseek error 40003: INVALID_TOKEN … — re-export the session: chimera auth login deepseek"}}`.
+The HTTP status stays 500 for compatibility.
 
 ---
 
